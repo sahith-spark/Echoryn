@@ -424,7 +424,7 @@ jobs:
       - name: Install native build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build cmake g++
+          sudo apt-get install -y ninja-build cmake g++ libvulkan-dev mesa-vulkan-drivers glslang-tools
           sdkmanager "ndk;27.2.12479018"
 
       - name: Fetch pinned Demucs engine
@@ -608,6 +608,145 @@ jobs:
           python3 "$RUNNER_TEMP/eva-dispatch.py" "$RUNNER_TEMP/demucs"
           git -C "$RUNNER_TEMP/demucs" diff > output/EVA-Native-V4.patch
 
+      - name: Optimize GPU memory and validate FP32 output
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/echoryn-memory.py" <<'ECHORYN_MEMORY_PY'
+          from pathlib import Path
+          import subprocess, sys
+
+          OLD_GEMM = '''    const size_t nC = size_t(ldc) * (N - 1) + M;
+              sdgpu::Buf a = (flags & kConstA) ? batch->weights(A, nA) : batch->input(A, nA);
+              sdgpu::Buf b = (flags & kConstB) ? batch->weights(B, nB) : batch->input(B, nB);
+              sdgpu::Buf c = beta != 0.0f ? batch->input(C, nC) : batch->scratch(nC);
+              batch->gemm(ta, tb, M, N, K, alpha, a, 0, lda, b, 0, ldb, beta, c, 0, ldc);
+              // Only the M x N block of C is written back, column by column when C
+              // is a block of a larger matrix.
+              if (ldc == M)
+                  batch->output(c, 0, C, size_t(M) * N);
+              else
+                  for (int n = 0; n < N; ++n)
+                      batch->output(c, size_t(n) * ldc, C + size_t(n) * ldc, M);'''
+          NEW_GEMM = '''    // ECHORYN: beta=0 never needs the previous C or its padding.
+              // Keep a compact GPU result and scatter back only real output columns.
+              // For beta!=0 retain the original layout and accumulation semantics.
+              const int gpuLdc = beta == 0.0f ? M : ldc;
+              const size_t nC = size_t(gpuLdc) * (N - 1) + M;
+              sdgpu::Buf a = (flags & kConstA) ? batch->weights(A, nA) : batch->input(A, nA);
+              sdgpu::Buf b = (flags & kConstB) ? batch->weights(B, nB) : batch->input(B, nB);
+              sdgpu::Buf c = beta != 0.0f ? batch->input(C, nC) : batch->scratch(nC);
+              batch->gemm(ta, tb, M, N, K, alpha, a, 0, lda, b, 0, ldb, beta, c, 0, gpuLdc);
+              if (ldc == M)
+                  batch->output(c, 0, C, size_t(M) * N);
+              else
+                  for (int n = 0; n < N; ++n)
+                      batch->output(c, size_t(n) * gpuLdc, C + size_t(n) * ldc, M);'''
+          OLD_READBACK = '''    for (const auto &o : im.outs)
+              {
+                  const Buffer &b = im.bufs[o.id];
+                  if (!b.coherent)
+                  {
+                      VkMappedMemoryRange r{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+                      r.memory = b.mem;
+                      r.offset = 0;
+                      r.size = VK_WHOLE_SIZE;
+                      d.vkInvalidateMappedMemoryRanges(d.dev, 1, &r);
+                  }
+                  std::memcpy(o.dst, b.map + o.off, o.n * sizeof(float));
+              }
+              return true;'''
+          NEW_READBACK = '''    // ECHORYN: each mapped allocation needs invalidating only once after
+              // the fence, not once per column. Do it before any host output write,
+              // so a Vulkan error leaves C untouched for the existing CPU fallback.
+              std::vector<VkMappedMemoryRange> ranges;
+              std::vector<bool> seen(im.bufs.size(), false);
+              for (const auto &o : im.outs)
+              {
+                  if (seen[o.id]) continue;
+                  seen[o.id] = true;
+                  const Buffer &b = im.bufs[o.id];
+                  if (b.coherent) continue;
+                  if (std::any_of(ranges.begin(), ranges.end(), [&](const VkMappedMemoryRange &r) {
+                          return r.memory == b.mem;
+                      })) continue;
+                  VkMappedMemoryRange r{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+                  r.memory = b.mem;
+                  r.offset = 0;
+                  r.size = VK_WHOLE_SIZE;
+                  ranges.push_back(r);
+              }
+              if (!ranges.empty() && d.vkInvalidateMappedMemoryRanges(d.dev, uint32_t(ranges.size()), ranges.data()) != VK_SUCCESS)
+                  return false;
+              for (const auto &o : im.outs)
+              {
+                  const Buffer &b = im.bufs[o.id];
+                  std::memcpy(o.dst, b.map + o.off, o.n * sizeof(float));
+              }
+              return true;'''
+
+          def once(s, a, b):
+              if s.count(a) != 1: raise RuntimeError('Pinned source mismatch: '+a[:100])
+              return s.replace(a,b,1)
+
+          def apply(root):
+              assert subprocess.check_output(['git','-C',str(root),'rev-parse','HEAD'],text=True).strip() == 'f4bc42b6c209beea2aa4a04d37c75cd06b0c90d2'
+              p=root/'src/compute/gemm.cpp'; s=once(p.read_text(),OLD_GEMM,NEW_GEMM)
+              anchor='} // namespace\n\nvoid set_gpu_min_macs(double macs)'
+              s=once(s,anchor,''' } // namespace
+
+          #ifndef __ANDROID__
+          // Host correctness tests must exercise the actual GPU GEMM route, not the
+          // adaptive policy that might choose the CPU for its first observation.
+          bool echoryn_test_gpu_gemm(bool ta, bool tb, int M, int N, int K, float alpha,
+                                     const float *A, int lda, const float *B, int ldb,
+                                     float beta, float *C, int ldc)
+          {
+              return gpu_gemm(ta,tb,M,N,K,alpha,A,lda,B,ldb,beta,C,ldc,0);
+          }
+          #endif
+
+          void set_gpu_min_macs(double macs)'''.lstrip())
+              p.write_text(s)
+              p=root/'src/compute/gpu.cpp'; p.write_text(once(p.read_text(),OLD_READBACK,NEW_READBACK))
+              p=root/'tools/gpu_test.cpp'; s=p.read_text()
+              s=once(s,'static double max_rel(','''namespace sdgemm {
+          bool echoryn_test_gpu_gemm(bool ta, bool tb, int M, int N, int K, float alpha,
+                                     const float *A, int lda, const float *B, int ldb,
+                                     float beta, float *C, int ldc);
+          }
+
+          static double max_rel(''')
+              s=once(s,'        {false, false, 100, 37, 53, 1, 0, 3, 5, 7},','''        {false, false, 100, 37, 53, 1, 0, 3, 5, 7},
+                  {true, false, 37, 83, 51, 0.75f, 0, 3, 5, 513},
+                  {false, true, 37, 83, 51, 0.75f, 0, 3, 5, 513},
+                  {true, true, 37, 83, 51, 0.75f, 0, 3, 5, 513},''')
+              s=once(s,'        g.reset();\n        const double e =', '''        g.reset();
+                  std::vector<float> compact = C0;
+                  const bool compactRan = sdgemm::echoryn_test_gpu_gemm(c.ta,c.tb,c.M,c.N,c.K,c.alpha,A.data(),lda,B.data(),ldb,c.beta,compact.data(),ldc);
+                  bool paddingOK = true;
+                  for (int col=0; col<c.N; ++col)
+                      for (int row=c.M; row<ldc; ++row)
+                          paddingOK = paddingOK && compact[size_t(col)*ldc+row] == C0[size_t(col)*ldc+row];
+                  const double compactErr = compactRan ? max_rel(Ccpu.data(),compact.data(),compact.size()) : 1e9;
+                  const bool compactPass = compactRan && paddingOK && compactErr < 1e-4;
+                  ok = ok && compactPass;
+                  std::printf("ECHORYN compact/readback M=%d N=%d ldc=%d beta=%.2f err=%.2e %s\\n", c.M,c.N,ldc,c.beta,compactErr,compactPass?"PASS":"FAIL");
+                  const double e =''')
+              p.write_text(s)
+              subprocess.run(['git','-C',str(root),'diff','--check'],check=True)
+              print('ECHORYN memory patch applied; model/shader/math unchanged')
+
+          if __name__=='__main__': apply(Path(sys.argv[1]))
+          ECHORYN_MEMORY_PY
+          python3 "$RUNNER_TEMP/echoryn-memory.py" "$RUNNER_TEMP/demucs"
+          cmake -S "$RUNNER_TEMP/demucs" -B "$RUNNER_TEMP/echoryn-host" -G Ninja -DCMAKE_BUILD_TYPE=Release -DSDENGINE_TOOLS=ON -DSDENGINE_JNI=OFF
+          cmake --build "$RUNNER_TEMP/echoryn-host" --target sdgpu_test --parallel 2
+          SD_GPU_ALLOW_CPU=1 "$RUNNER_TEMP/echoryn-host/sdgpu_test" | tee output/Echoryn-native-verification.txt
+          grep -F 'all ok' output/Echoryn-native-verification.txt
+          grep -F 'ECHORYN compact/readback' output/Echoryn-native-verification.txt
+          git -C "$RUNNER_TEMP/demucs" diff > output/Echoryn-Native-Memory.patch
+
       - name: Compile ARM64 native engine
         run: |
           cmake \
@@ -702,7 +841,7 @@ jobs:
           done
           cp --parents ECHORYN-NOTICE.md branding/echoryn-logo.svg app/src/main/res/drawable/echoryn_icon_foreground.xml app/src/main/res/drawable/echoryn_icon_monochrome.xml app/src/main/res/drawable/echoryn_icon_background.xml "$RUNNER_TEMP/echoryn-source"
           git rev-parse HEAD > "$RUNNER_TEMP/echoryn-source/BASE-COMMIT.txt"
-          cp output/EVA-Native-V4.patch "$RUNNER_TEMP/echoryn-source/"
+          cp output/Echoryn-Native-Memory.patch output/Echoryn-native-verification.txt "$RUNNER_TEMP/echoryn-source/"
           tar -czf output/Echoryn-modified-source.tar.gz -C "$RUNNER_TEMP/echoryn-source" .
 
       - name: Publish verified APK to private repository release
@@ -722,10 +861,11 @@ jobs:
             output/Echoryn-apk-info.txt \
             output/Echoryn-modified-source.tar.gz \
             output/Echoryn-NOTICE.md \
+            output/Echoryn-native-verification.txt \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
             --title "Echoryn test build ${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}" \
-            --notes "Private Android ARM64 test build. Original HTDemucs 6S model. Build/package checks passed; device runtime and performance not yet verified." \
+            --notes "Private Android ARM64 native memory optimization test build. Original HTDemucs 6S model. Build/package checks passed; device runtime and performance not yet verified." \
             --prerelease
           url=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json url --jq .url)
           echo "APK release: $url"
