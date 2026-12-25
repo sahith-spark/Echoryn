@@ -30,7 +30,7 @@ jobs:
       - name: Create independent benchmark project
         shell: bash
         run: |
-          mkdir -p bench/app/src/main/java/com/sahith/echoryn/bench bench/app/src/main/assets
+          mkdir -p bench/app/src/main/java/com/sahith/echoryn/bench bench/app/src/main/assets bench/app/src/main/res/values
           cd bench
           cat > settings.gradle <<'GRADLE'
           pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
@@ -60,9 +60,13 @@ jobs:
           android.useAndroidX=true
           org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
           PROPS
+          cat > app/src/main/res/values/strings.xml <<'RESXML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources><string name="app_name">Echoryn ARM V3</string></resources>
+          RESXML
           cat > app/src/main/AndroidManifest.xml <<'XML'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-            <application android:label="Echoryn ARM V3" android:allowBackup="false" android:theme="@android:style/Theme.Material.NoActionBar">
+            <application android:label="@string/app_name" android:allowBackup="false" android:theme="@android:style/Theme.Material.NoActionBar">
               <activity android:name=".MainActivity" android:exported="true" android:configChanges="orientation|screenSize">
                 <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
               </activity>
@@ -267,9 +271,20 @@ jobs:
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:?Android SDK root missing}}"
           "$SDK_ROOT/build-tools/34.0.0/aapt" dump badging "$APK" > apk-info.txt
           grep -F "package: name='com.sahith.echoryn.armbench.v3' versionCode='3' versionName='3.0'" apk-info.txt
-          grep -F "application-label:'Echoryn ARM V3'" apk-info.txt
           python3 - "$APK" <<'PYVERIFY'
-          import hashlib, os, sys, zipfile
+          import hashlib, os, re, sys, zipfile
+          from pathlib import Path
+          badging = Path('apk-info.txt').read_text(encoding='utf-8')
+          label_lines = [line for line in badging.splitlines() if line.startswith(('application-label', 'application:'))]
+          print('AAPT label output:', *label_lines, sep='\n', flush=True)
+          expected = 'Echoryn ARM V3'
+          # AAPT may expose the default label or put a literal label on application:.
+          # Do not accept a substring or skip label verification.
+          default_labels = re.findall(r"^application-label:'([^']*)'\s*$", badging, re.M)
+          app_labels = re.findall(r"^application:\s+label='([^']*)'", badging, re.M)
+          labels = default_labels or app_labels
+          assert labels and all(label == expected for label in labels), f'Wrong/missing APK label: {labels!r}'
+          print('APK LABEL VERIFIED:', expected, flush=True)
           with zipfile.ZipFile(sys.argv[1]) as z:
               assert hashlib.sha256(z.read('assets/demucs.onnx')).hexdigest() == '761501fb6448709414eb4ce13d67dbd2866de165c94770c7d893d63b9ba0c2d1', 'Wrong model'
               dex = [z.read(n) for n in z.namelist() if n.startswith('classes') and n.endswith('.dex')]
@@ -297,6 +312,9 @@ jobs:
             echo "[Download this exact APK](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${TAG}/${APK})"
             echo "[Open this exact release](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${TAG})"
           } >> "$GITHUB_STEP_SUMMARY"
+
+
+name: Echoryn ARM V3 Verified Speed Test on: workflow_dispatch: permissions: co…
 
 
 
