@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: echoryn-android
@@ -361,6 +361,8 @@ jobs:
           replace_one(gradle,'applicationId = "com.music.bitchord"','applicationId = "com.sahith.echoryn"')
           replace_one(gradle,'applicationId = "com.dev.bitchord"','applicationId = "com.sahith.echoryn.dev"')
           replace_one(gradle,'resValue("string", "app_name", "BitChord Dev")','resValue("string", "app_name", "Echoryn")')
+          # The dev manifest overrides the main application label with a literal.
+          replace_one(app/'src/dev/AndroidManifest.xml','android:label="BitChord Dev"','android:label="@string/app_name"')
           replace_one(root/'settings.gradle.kts','rootProject.name = "BitChord"','rootProject.name = "Echoryn"')
           # App name across locales. Other localization text stays intact for the first build.
           for p in res.glob('values*/strings.xml'):
@@ -685,7 +687,8 @@ jobs:
           test -n "$AAPT"
           "$AAPT" dump badging "$APK" > output/Echoryn-apk-info.txt
           grep -F "package: name='com.sahith.echoryn.dev'" output/Echoryn-apk-info.txt
-          grep -F "application-label:'Echoryn'" output/Echoryn-apk-info.txt
+          grep -E '^application-label:|^launchable-activity:' output/Echoryn-apk-info.txt || true
+          grep -Fx "application-label:'Echoryn'" output/Echoryn-apk-info.txt
           cp "$APK" output/Echoryn-arm64.apk
           echo "EVA INTEGRATION BUILD PASSED"
           ls -lh output/
@@ -702,20 +705,40 @@ jobs:
           cp output/EVA-Native-V4.patch "$RUNNER_TEMP/echoryn-source/"
           tar -czf output/Echoryn-modified-source.tar.gz -C "$RUNNER_TEMP/echoryn-source" .
 
-      - name: Upload APK and source patch
-        uses: actions/upload-artifact@v4
-        with:
-          name: Echoryn-Android
-          path: output/
-          if-no-files-found: error
+      - name: Publish verified APK to private repository release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Never publish a build from this workflow to a public repository.
+          visibility=$(gh repo view "$GITHUB_REPOSITORY" --json visibility --jq .visibility)
+          test "$visibility" = PRIVATE || { echo "Expected a private repository; refusing release upload."; exit 1; }
+          tag="echoryn-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          sha256sum output/Echoryn-arm64.apk > output/Echoryn-arm64.apk.sha256
+          gh release create "$tag" \
+            output/Echoryn-arm64.apk \
+            output/Echoryn-arm64.apk.sha256 \
+            output/Echoryn-apk-info.txt \
+            output/Echoryn-modified-source.tar.gz \
+            output/Echoryn-NOTICE.md \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Echoryn test build ${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}" \
+            --notes "Private Android ARM64 test build. Original HTDemucs 6S model. Build/package checks passed; device runtime and performance not yet verified." \
+            --prerelease
+          url=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json url --jq .url)
+          echo "APK release: $url"
+          printf '### Echoryn APK\n[Download from private release](%s)\n' "$url" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload test reports on failure
+      - name: Print test failure details without artifacts
         if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: eva-test-reports
-          path: app/build/reports/tests/
-          if-no-files-found: ignore
+        shell: bash
+        run: |
+          if [ -f output/Echoryn-apk-info.txt ]; then
+            grep -E '^package:|^application-label:|^launchable-activity:' output/Echoryn-apk-info.txt || true
+          fi
+          echo "Inspect the first failing step. No Actions artifacts are uploaded."
 
 
 
