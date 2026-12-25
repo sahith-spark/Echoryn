@@ -1,4 +1,4 @@
-name: Echoryn ONNX Speed Test
+name: Echoryn ARM V3 Verified Speed Test
 on:
   workflow_dispatch:
 permissions:
@@ -44,11 +44,11 @@ jobs:
               namespace 'com.sahith.echoryn.bench'
               compileSdk 34
               defaultConfig {
-                  applicationId 'com.sahith.echoryn.bench'
+                  applicationId 'com.sahith.echoryn.armbench.v3'
                   minSdk 29
                   targetSdk 34
-                  versionCode 2
-                  versionName '2.0'
+                  versionCode 3
+                  versionName '3.0'
                   ndk { abiFilters 'arm64-v8a' }
               }
               androidResources { noCompress += ['onnx'] }
@@ -62,7 +62,7 @@ jobs:
           PROPS
           cat > app/src/main/AndroidManifest.xml <<'XML'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-            <application android:label="Echoryn Speed Test" android:allowBackup="false" android:theme="@android:style/Theme.Material.NoActionBar">
+            <application android:label="Echoryn ARM V3" android:allowBackup="false" android:theme="@android:style/Theme.Material.NoActionBar">
               <activity android:name=".MainActivity" android:exported="true" android:configChanges="orientation|screenSize">
                 <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
               </activity>
@@ -90,9 +90,9 @@ jobs:
                   super.onCreate(b);
                   getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                   LinearLayout root=new LinearLayout(this); root.setOrientation(1); root.setPadding(24,24,24,24);
-                  start=new Button(this); start.setText("RUN ARM SPEED TEST"); root.addView(start);
+                  start=new Button(this); start.setText("RUN ARM V3 SPEED TEST"); root.addView(start);
                   ScrollView scroll=new ScrollView(this); report=new TextView(this); report.setTextSize(16); scroll.addView(report); root.addView(scroll,new LinearLayout.LayoutParams(-1,0,1)); setContentView(root);
-                  report.setText("HTDemucs 6S | 3.9-second ONNX graph\nCPU and XNNPACK tuning. Synthetic input only. No song playback.\nDisconnect charging. Keep this screen open.\n");
+                  report.setText("ECHORYN ARM V3 | BUILD __BUILD_ID__\nHTDemucs 6S | 3.9-second ONNX graph\nCPU and XNNPACK tuning. Synthetic input only. No song playback.\nDisconnect charging. Keep this screen open.\n");
                   start.setOnClickListener(v->{if(running)return;running=true;start.setEnabled(false);new Thread(this::runTest,"demucs-bench").start();});
               }
               private void log(String s){runOnUiThread(()->report.append(s+"\n"));}
@@ -235,6 +235,15 @@ jobs:
               }
           }
           JAVA
+          python3 - <<'PYBUILD'
+          import os
+          from pathlib import Path
+          p = Path('app/src/main/java/com/sahith/echoryn/bench/MainActivity.java')
+          s = p.read_text()
+          assert s.count('__BUILD_ID__') == 1
+          build = os.environ['GITHUB_RUN_ID'] + '-' + os.environ['GITHUB_RUN_ATTEMPT']
+          p.write_text(s.replace('__BUILD_ID__', build))
+          PYBUILD
       - name: Fetch and verify phone-oriented HTDemucs six-stem export
         shell: bash
         run: |
@@ -246,19 +255,48 @@ jobs:
           Source and terms: https://github.com/facebookresearch/demucs
           This benchmark uses an externally published FP16-storage, shorter-window export. Do not redistribute commercially without checking checkpoint-specific terms.
           NOTICE
-      - name: Build standalone Android APK
+      - name: Build and verify standalone V3 APK
         shell: bash
         run: |
+          set -euo pipefail
           cd bench
           gradle --no-daemon :app:assembleDebug
-          cp app/build/outputs/apk/debug/app-debug.apk ../Echoryn-ARM-Speed-Test.apk
-          python3 -c 'import zipfile; z=zipfile.ZipFile("../Echoryn-ARM-Speed-Test.apk"); assert "assets/demucs.onnx" in z.namelist(); print("ONNX MODEL PACKAGED")'
-      - name: Publish to private repository release
+          APK="Echoryn-ARM-V3-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "../$APK"
+          cd ..
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:?Android SDK root missing}}"
+          "$SDK_ROOT/build-tools/34.0.0/aapt" dump badging "$APK" > apk-info.txt
+          grep -F "package: name='com.sahith.echoryn.armbench.v3' versionCode='3' versionName='3.0'" apk-info.txt
+          grep -F "application-label:'Echoryn ARM V3'" apk-info.txt
+          python3 - "$APK" <<'PYVERIFY'
+          import hashlib, os, sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              assert hashlib.sha256(z.read('assets/demucs.onnx')).hexdigest() == '761501fb6448709414eb4ce13d67dbd2866de165c94770c7d893d63b9ba0c2d1', 'Wrong model'
+              dex = [z.read(n) for n in z.namelist() if n.startswith('classes') and n.endswith('.dex')]
+              build = os.environ['GITHUB_RUN_ID'] + '-' + os.environ['GITHUB_RUN_ATTEMPT']
+              for marker in ['ECHORYN ARM V3 | BUILD ' + build, 'RUN ARM V3 SPEED TEST', 'XNNPACK candidate actual provider kernel events', 'addXnnpack']:
+                  assert any(marker.encode() in d for d in dex), 'Missing APK code: ' + marker
+          print('V3 APK IDENTITY, MODEL CHECKSUM AND XNNPACK CODE VERIFIED')
+          PYVERIFY
+          sha256sum "$APK" > "$APK.sha256"
+      - name: Publish verified V3 APK to private release
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh release create "onnx-arm-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" Echoryn-ARM-Speed-Test.apk --title "Echoryn ARM Speed Test ${GITHUB_RUN_ID}" --notes "Standalone synthetic inference benchmark; not a karaoke player." --prerelease --target "$GITHUB_SHA"
+          set -euo pipefail
+          BUILD="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          TAG="arm-v3-${BUILD}"
+          APK="Echoryn-ARM-V3-${BUILD}.apk"
+          gh release create "$TAG" "$APK" "$APK.sha256" --repo "$GH_REPO" --title "Echoryn ARM V3 | $BUILD" --notes "Verified package com.sahith.echoryn.armbench.v3, version 3.0. Standalone synthetic benchmark, not a karaoke player." --prerelease --target "$GITHUB_SHA"
+          {
+            echo '## Verified Echoryn ARM V3 APK'
+            echo "Build: $BUILD"
+            echo 'Package: com.sahith.echoryn.armbench.v3 | Version: 3.0'
+            echo "[Download this exact APK](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${TAG}/${APK})"
+            echo "[Open this exact release](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${TAG})"
+          } >> "$GITHUB_STEP_SUMMARY"
 
 
 
