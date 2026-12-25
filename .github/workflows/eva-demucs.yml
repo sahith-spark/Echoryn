@@ -1,4 +1,4 @@
-name: EVA Demucs Final Integration
+name: Echoryn Android Build
 
 on:
   workflow_dispatch:
@@ -7,7 +7,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: eva-demucs-final
+  group: echoryn-android
   cancel-in-progress: true
 
 jobs:
@@ -240,12 +240,11 @@ jobs:
                   active.demucsMode = true
                   active.fastMode = false
                   val item = exoPlayer.currentMediaItem
-                  val currentUri = item?.localConfiguration?.uri
+                  val currentUri = item?.let { resolveLocalUri(it.mediaId, it) }
                   val nextIndex = exoPlayer.nextMediaItemIndex
                   val nextUri =
                       if (nextIndex in 0 until exoPlayer.mediaItemCount) {
-                          exoPlayer.getMediaItemAt(nextIndex)
-                              .localConfiguration?.uri
+                          exoPlayer.getMediaItemAt(nextIndex).let { resolveLocalUri(it.mediaId, it) }
                       } else null
                   demucsPreparation.follow(feature, currentUri, nextUri)
                   if (!feature) {
@@ -276,7 +275,7 @@ jobs:
                       return
                   }
                   val on = AppSettings.karaokeEnabled.value
-                  val uri = exoPlayer.currentMediaItem?.localConfiguration?.uri
+                  val uri = exoPlayer.currentMediaItem?.let { resolveLocalUri(it.mediaId, it) }
                   val state = uri?.let { demucsPreparation.states.value[it] }
                   if (!on) {
                       karaokeSilentTicks = 0
@@ -338,6 +337,87 @@ jobs:
           git diff --check
           mkdir -p output
           git diff > output/EVA-Integration.patch
+
+      - name: Apply Echoryn identity
+        shell: bash
+        run: |
+          python3 <<'ECHORYN_BRANDING'
+          from pathlib import Path
+          import os, re, json, xml.etree.ElementTree as ET
+          root=Path('.')
+          app=root/'app'
+          res=app/'src/main/res'
+          repo=os.environ.get('GITHUB_REPOSITORY','sahith-spark/Echoryn')
+          assert re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repo), 'Invalid repository'
+          def replace_one(path,old,new):
+              s=path.read_text(encoding='utf-8')
+              if s.count(old)!=1: raise SystemExit(f'{path}: expected one anchor: {old[:80]}')
+              path.write_text(s.replace(old,new,1),encoding='utf-8')
+          def write(path,content):
+              path.parent.mkdir(parents=True,exist_ok=True)
+              path.write_text(content,encoding='utf-8')
+          # Only app IDs change; namespace/class names/JNI signatures are deliberately preserved.
+          gradle=app/'build.gradle.kts'
+          replace_one(gradle,'applicationId = "com.music.bitchord"','applicationId = "com.sahith.echoryn"')
+          replace_one(gradle,'applicationId = "com.dev.bitchord"','applicationId = "com.sahith.echoryn.dev"')
+          replace_one(gradle,'resValue("string", "app_name", "BitChord Dev")','resValue("string", "app_name", "Echoryn")')
+          replace_one(root/'settings.gradle.kts','rootProject.name = "BitChord"','rootProject.name = "Echoryn"')
+          # App name across locales. Other localization text stays intact for the first build.
+          for p in res.glob('values*/strings.xml'):
+              s=p.read_text(encoding='utf-8')
+              s=re.sub(r'(<string\s+name="app_name"[^>]*>)[^<]*(</string>)',r'\g<1>Echoryn\g<2>',s)
+              p.write_text(s,encoding='utf-8')
+          assert '<string name="app_name">Echoryn</string>' in (res/'values/strings.xml').read_text()
+          # Keep all existing icon resource IDs (the settings code depends on them).
+          # Replace adaptive icon definitions; their existing legacy rasters will not be
+          # selected on the supported Android 8+ devices when anydpi is available.
+          FOREGROUND='<?xml version="1.0" encoding="utf-8"?>\n<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">\n    <path android:pathData="M28,41 C39,41 42,29 54,29 C66,29 69,41 80,41" android:fillColor="#00000000" android:strokeColor="#78F4EC" android:strokeWidth="6" android:strokeLineCap="round" android:strokeLineJoin="round"/>\n    <path android:pathData="M28,54 C39,54 42,42 54,42 C66,42 69,54 80,54" android:fillColor="#00000000" android:strokeColor="#32CADF" android:strokeWidth="6" android:strokeLineCap="round" android:strokeLineJoin="round"/>\n    <path android:pathData="M28,67 C39,67 42,55 54,55 C66,55 69,67 80,67" android:fillColor="#00000000" android:strokeColor="#6C8CFF" android:strokeWidth="6" android:strokeLineCap="round" android:strokeLineJoin="round"/>\n    <path android:fillColor="#78F4EC" android:pathData="M78,76 A3,3 0,1 1,72 76 A3,3 0,1 1,78 76 Z"/>\n</vector>\n'
+          MONO='<?xml version="1.0" encoding="utf-8"?>\n<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">\n    <path android:pathData="M28,41 C39,41 42,29 54,29 C66,29 69,41 80,41" android:fillColor="#00000000" android:strokeColor="#FFFFFFFF" android:strokeWidth="6" android:strokeLineCap="round" android:strokeLineJoin="round"/>\n    <path android:pathData="M28,54 C39,54 42,42 54,42 C66,42 69,54 80,54" android:fillColor="#00000000" android:strokeColor="#FFFFFFFF" android:strokeWidth="6" android:strokeLineCap="round" android:strokeLineJoin="round"/>\n    <path android:pathData="M28,67 C39,67 42,55 54,55 C66,55 69,67 80,67" android:fillColor="#00000000" android:strokeColor="#FFFFFFFF" android:strokeWidth="6" android:strokeLineCap="round" android:strokeLineJoin="round"/>\n    <path android:fillColor="#FFFFFFFF" android:pathData="M78,76 A3,3 0,1 1,72 76 A3,3 0,1 1,78 76 Z"/>\n</vector>\n'
+          BACKGROUND='<?xml version="1.0" encoding="utf-8"?>\n<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle"><solid android:color="#0B1428"/></shape>\n'
+          ADAPTIVE='<?xml version="1.0" encoding="utf-8"?>\n<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android"><background android:drawable="@drawable/echoryn_icon_background"/><foreground android:drawable="@drawable/echoryn_icon_foreground"/><monochrome android:drawable="@drawable/echoryn_icon_monochrome"/></adaptive-icon>\n'
+          SVG='<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 108 108"><rect x="2" y="2" width="104" height="104" rx="24" fill="#0B1428"/><path d="M28,41 C39,41 42,29 54,29 C66,29 69,41 80,41" fill="none" stroke="#78F4EC" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/><path d="M28,54 C39,54 42,42 54,42 C66,42 69,54 80,54" fill="none" stroke="#32CADF" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/><path d="M28,67 C39,67 42,55 54,55 C66,55 69,67 80,67" fill="none" stroke="#6C8CFF" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/><circle cx="75" cy="76" r="3" fill="#78F4EC"/></svg>'
+          write(res/'drawable/echoryn_icon_foreground.xml',FOREGROUND)
+          write(res/'drawable/echoryn_icon_monochrome.xml',MONO)
+          write(res/'drawable/echoryn_icon_background.xml',BACKGROUND)
+          icons=res/'mipmap-anydpi'
+          assert (icons/'ic_launcher.xml').is_file(), 'Launcher layout changed upstream'
+          for p in icons.glob('*.xml'):
+              if '<adaptive-icon' in p.read_text(encoding='utf-8'):
+                  write(p,ADAPTIVE)
+          for p in [res/'drawable/echoryn_icon_foreground.xml',res/'drawable/echoryn_icon_monochrome.xml',res/'drawable/echoryn_icon_background.xml',icons/'ic_launcher.xml']:
+              ET.parse(p)
+          # Keep settings icon previews consistent: use the new launcher resource for preview.
+          icon_code=app/'src/main/java/com/music/bitchord/AppIcon.kt'
+          s=icon_code.read_text(encoding='utf-8')
+          s=re.sub(r'R\.mipmap\.ic_[a-z0-9_]+_foreground', 'R.mipmap.ic_launcher', s)
+          write(icon_code,s)
+          # Direct releases to our new repository; do not offer upstream BitChord APK updates.
+          update=app/'src/main/java/com/music/bitchord/data/AppUpdateChecker.kt'
+          replace_one(update,'private val RELEASE_REPOS = listOf("TeamBitChord/BitChord", "kushagrasinghx/BitChord")',f'private val RELEASE_REPOS = listOf("{repo}")')
+          s=gradle.read_text(encoding='utf-8')
+          assert s.count('BitChord-')>=1
+          s=s.replace('\\"BitChord-\\"','\\"Echoryn-\\"',1)
+          assert 'Echoryn-' in s, 'Update APK prefix not replaced'
+          write(gradle,s)
+          # Keep original upstream author link; add truthful new maintainer identity.
+          settings=app/'src/main/java/com/music/bitchord/ui/screens/SettingsSheet.kt'
+          old='withLink(LinkAnnotation.Url("https://github.com/kushagrasinghx/BitChord", linkStyles)) {'
+          new='append("Echoryn • Maintainer: Sahith\\n")\n                withLink(LinkAnnotation.Url("https://github.com/'+repo+'", linkStyles)) {\n                    append("Echoryn source")\n                }\n                append("  ")\n                '+old
+          replace_one(settings,old,new)
+          replace_one(settings,'append("Developer")','append("Upstream developer")')
+          write(root/'ECHORYN-NOTICE.md',"""# Echoryn — modified Android music player
+          Maintainer of this derivative: Sahith.
+          Based on BitChord (TeamBitChord and original contributors), GPL-3.0. Original copyright and license notices are retained. This is not an official BitChord release.
+          Native separation: StemDeck/Demucs engine by its upstream authors, original HTDemucs 6S weights. See bundled notices and original source links. The brand identity and changes in this build do not imply authorship of upstream code or models.
+          Release source must include the corresponding modified source, build scripts and applicable licenses. No guarantee of trademark availability or third-party service compatibility.
+          """)
+          write(root/'branding/echoryn-logo.svg',SVG)
+          write(root/'output/Echoryn-logo.svg',SVG)
+          write(root/'output/Echoryn-NOTICE.md',(root/'ECHORYN-NOTICE.md').read_text())
+          print('ECHORYN BRANDING APPLIED; original code namespace and JNI class retained')
+          ECHORYN_BRANDING
+          git diff --check
+          git diff > output/Echoryn-Integration.patch
 
       - name: Install native build tools
         run: |
@@ -583,7 +663,7 @@ jobs:
       - name: Test and build APK
         run: |
           chmod +x gradlew
-          ./gradlew :app:testDevDebugUnitTest :app:assembleDevDebug
+          ./gradlew -Pbitchord.bundleWear=false :app:testDevDebugUnitTest :app:assembleDevDebug
 
       - name: Verify APK contents
         run: |
@@ -601,14 +681,31 @@ jobs:
               print("NATIVE ENGINE PACKAGED")
               print("SIX STEM MODEL VERIFIED")
           PY
-          cp "$APK" output/BitChord-EVA-arm64.apk
+          AAPT=$(find "$ANDROID_HOME/build-tools" -name aapt -type f | sort -V | tail -n 1)
+          test -n "$AAPT"
+          "$AAPT" dump badging "$APK" > output/Echoryn-apk-info.txt
+          grep -F "package: name='com.sahith.echoryn.dev'" output/Echoryn-apk-info.txt
+          grep -F "application-label:'Echoryn'" output/Echoryn-apk-info.txt
+          cp "$APK" output/Echoryn-arm64.apk
           echo "EVA INTEGRATION BUILD PASSED"
           ls -lh output/
+
+      - name: Collect modified source files and native patch
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/echoryn-source"
+          git diff --name-only -z | while IFS= read -r -d '' f; do
+            if [ -f "$f" ]; then cp --parents "$f" "$RUNNER_TEMP/echoryn-source"; fi
+          done
+          cp --parents ECHORYN-NOTICE.md branding/echoryn-logo.svg app/src/main/res/drawable/echoryn_icon_foreground.xml app/src/main/res/drawable/echoryn_icon_monochrome.xml app/src/main/res/drawable/echoryn_icon_background.xml "$RUNNER_TEMP/echoryn-source"
+          git rev-parse HEAD > "$RUNNER_TEMP/echoryn-source/BASE-COMMIT.txt"
+          cp output/EVA-Native-V4.patch "$RUNNER_TEMP/echoryn-source/"
+          tar -czf output/Echoryn-modified-source.tar.gz -C "$RUNNER_TEMP/echoryn-source" .
 
       - name: Upload APK and source patch
         uses: actions/upload-artifact@v4
         with:
-          name: BitChord-EVA-Integrated
+          name: Echoryn-Android
           path: output/
           if-no-files-found: error
 
