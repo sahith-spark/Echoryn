@@ -1,4 +1,4 @@
-name: Echoryn Demucs INT8 Conversion
+name: Echoryn Demucs Operator Optimizer
 on:
   workflow_dispatch:
 permissions:
@@ -6,7 +6,7 @@ permissions:
 jobs:
   quantize:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 20
     steps:
       - uses: actions/setup-python@v5
         with:
@@ -19,11 +19,11 @@ jobs:
           set -euo pipefail
           curl --fail --location --retry 3 'https://huggingface.co/Andremi/audioweb-models/resolve/main/demucs_htdemucs_6s_s39_fp16w_ca.onnx' -o original.onnx
           echo '761501fb6448709414eb4ce13d67dbd2866de165c94770c7d893d63b9ba0c2d1  original.onnx' | sha256sum -c -
-      - name: Convert selected large MatMul weights to INT8 and check outputs
+      - name: Profile and automatically search selective optimization candidates
         shell: bash
         run: |
           set -euo pipefail
-          cat > echoryn_quantize.py <<'PYCONVERT'
+          cat > echoryn_optimizer.py <<'PYOPT'
           """Selective dynamic INT8 MatMul conversion for the pinned AudioWeb HTDemucs 6S export.
           Keeps FP32 activation/output interface, other operators and six stems intact.
           """
@@ -33,15 +33,15 @@ jobs:
           import onnx
           from onnx import TensorProto, helper, numpy_helper
           import onnxruntime as ort
-          
+
           EXPECTED_SHA = '761501fb6448709414eb4ce13d67dbd2866de165c94770c7d893d63b9ba0c2d1'
           N, HOP, FFT = 171990, 1024, 4096
           STEMS = ('drums','bass','other','vocals','guitar','piano')
-          
+
           def digest(p):
               with open(p, 'rb') as f: return hashlib.file_digest(f, 'sha256').hexdigest()
-          
-          def convert(src, dst):
+
+          def convert(src, dst, allow=None, discover=False):
               m = onnx.load(src)
               g = m.graph
               inits = {x.name:x for x in g.initializer}
@@ -81,6 +81,12 @@ jobs:
                   b = const(node.input[1])
                   if b is None or b.ndim != 2 or b.size < 65536 or b.dtype != np.float32 or not np.isfinite(b).all():
                       new.append(node); continue
+                  node_id = node.name or node.output[0]
+                  if discover:
+                      selected.append({'node':node_id,'weight_shape':list(b.shape),'parameters':int(b.size)})
+                      new.append(node); continue
+                  if allow is not None and node_id not in allow:
+                      new.append(node); continue
                   a, weight = node.input
                   if weight not in qcache:
                       q, bs, bz = fresh('weight'),fresh('weight_scale'),fresh('weight_zero')
@@ -97,6 +103,7 @@ jobs:
                       helper.make_node('Mul',[flt,sc],list(node.output),name=fresh('dequant')),
                   ])
                   selected.append({'node':node.name or node.output[0],'weight_shape':list(b.shape)})
+              if discover: return selected
               if not selected: raise RuntimeError('No suitable FP32 constant MatMul weights found. No fake INT8 model will be published.')
               # Prune only now-unused pure constant transforms and initializers. Preserve all other nodes.
               needed={v.name for v in g.output}; kept=[]
@@ -115,7 +122,7 @@ jobs:
               counts=collections.Counter(n.op_type for n in g.node)
               print('Quantized MatMul count:',len(selected),'Actual MatMulInteger nodes:',counts['MatMulInteger'],flush=True)
               return {'selected':selected,'operator_counts':dict(counts)}
-          
+
           def fixture(seed):
               rng=np.random.default_rng(seed)
               t=np.arange(N,dtype=np.float64)/44100
@@ -137,87 +144,135 @@ jobs:
               spec=np.stack((c.real,c.imag),axis=-1).astype(np.float32)
               assert spec.shape==(2,2048,168,2),spec.shape
               return {'mix':x[None,...],'spec':spec[None,...]}
-          
-          def evaluate(path, inputs):
-              so=ort.SessionOptions(); so.intra_op_num_threads=2;so.inter_op_num_threads=1
+
+          def evaluate(path, inputs, threads=2, profile=False):
+              so=ort.SessionOptions(); so.intra_op_num_threads=threads;so.inter_op_num_threads=1
               so.graph_optimization_level=ort.GraphOptimizationLevel.ORT_ENABLE_ALL
               so.add_session_config_entry('session.intra_op.allow_spinning','0')
-              t=time.perf_counter(); s=ort.InferenceSession(str(path),sess_options=so,providers=['CPUExecutionProvider'])
-              init=time.perf_counter()-t
+              so.enable_profiling=profile
+              if profile: so.profile_file_prefix='demucs-profile'
+              s=ort.InferenceSession(str(path),sess_options=so,providers=['CPUExecutionProvider'])
               assert {x.name:tuple(x.shape) for x in s.get_inputs()}=={'mix':(1,2,N),'spec':(1,2,2048,168,2)}
               assert {x.name:tuple(x.shape) for x in s.get_outputs()}=={'freq':(1,6,4,2048,168),'time':(1,6,2,N)}
               names=['freq','time']; out=[]; timings=[]
+              # Same input, same warm-up policy for each candidate.
+              s.run(names,inputs[0])
               for inp in inputs:
                   t=time.perf_counter(); result=s.run(names,inp); timings.append(time.perf_counter()-t)
                   for v in result:
                       assert v.dtype==np.float32 and np.isfinite(v).all(), 'Invalid output'
                   out.append(result)
+              events=[]
+              if profile:
+                  p=Path(s.end_profiling()); events=json.loads(p.read_text());p.unlink()
               del s;gc.collect()
-              return out,timings,init
-          
+              return out,timings,events
+
+          def compare(reference, candidate):
+              worst=0.0
+              for ref,got in zip(reference,candidate):
+                  for a,b in zip(ref,got):
+                      for j in range(6):
+                          x=a[0,j].astype(np.float64); y=b[0,j].astype(np.float64)
+                          worst=max(worst,float(np.linalg.norm((x-y).ravel())/max(np.linalg.norm(x.ravel()),1e-6)))
+              return worst
+
+          def summarize(events):
+              ops=collections.Counter(); nodes=collections.Counter()
+              for e in events:
+                  if e.get('cat')!='Node' or not e.get('name','').endswith('_kernel_time'):continue
+                  a=e.get('args',{}); d=e.get('dur',0)
+                  if d<=0:continue
+                  ops[a.get('op_name','unknown')]+=d
+                  nodes[e['name'][:-len('_kernel_time')]]+=d
+              return ops,nodes
+
           def main():
-              ap=argparse.ArgumentParser();ap.add_argument('source');ap.add_argument('output');ap.add_argument('--report',default='quantization-report.json');args=ap.parse_args()
-              src=Path(args.source);dst=Path(args.output)
-              if digest(src)!=EXPECTED_SHA:raise RuntimeError('Unexpected source model checksum')
-              report=convert(src,dst)
-              report.update({'source_sha256':digest(src),'candidate_sha256':digest(dst),'source_bytes':src.stat().st_size,'candidate_bytes':dst.stat().st_size,'platform':'GitHub x86 CPU; not Android','validation':'Two deterministic stereo synthetic inputs; relative output error, not separation SDR or listening test'})
-              inputs=[fixture(51),fixture(94)]
-              reference,rt,ri=evaluate(src,inputs)
-              candidate,ct,ci=evaluate(dst,inputs)
-              metrics=[]
-              # Per-stem, per-branch L2 error against original ONNX output. Reject large changes.
-              # 10% relative RMS is a conservative engineering screen, not perceptual quality proof.
-              for i,(ref,got) in enumerate(zip(reference,candidate)):
-                  for branch,a,b in zip(('freq','time'),ref,got):
-                      for j,stem in enumerate(STEMS):
-                          x=a[0,j].astype(np.float64);y=b[0,j].astype(np.float64)
-                          err=float(np.linalg.norm((x-y).ravel())/max(np.linalg.norm(x.ravel()),1e-6))
-                          metrics.append({'fixture':i,'branch':branch,'stem':stem,'relative_l2':err})
-              worst=max(m['relative_l2'] for m in metrics)
-              report.update({'reference_seconds':rt,'candidate_seconds':ct,'reference_init_seconds':ri,'candidate_init_seconds':ci,'desktop_speed_ratio':statistics.median(rt)/statistics.median(ct),'worst_relative_l2':worst,'output_metrics':metrics,'numerical_screen_pass':worst<=.10})
-              Path(args.report).write_text(json.dumps(report,indent=2)+'\n')
-              print(json.dumps({k:v for k,v in report.items() if k not in ('selected','output_metrics','operator_counts')},indent=2),flush=True)
-              if worst>.10:raise RuntimeError('Numerical screen failed; do not install or publish candidate')
-          
+              src=Path('original.onnx'); assert digest(src)==EXPECTED_SHA
+              inputs=[fixture(51),fixture(94),fixture(137)]
+              reference,rt,_=evaluate(src,inputs)
+              _,_,events=evaluate(src,inputs,profile=True)
+              ops,nodes=summarize(events); total=sum(ops.values())
+              eligible=convert(src,None,discover=True)
+              # Match profiled names exactly where possible; otherwise rank by matrix size.
+              ranked=sorted(eligible,key=lambda x:(nodes.get(x['node'],0),x['parameters']),reverse=True)
+              matched=sum(nodes.get(x['node'],0) for x in ranked)
+              print('Operator profile (summed kernel time, not wall time):',flush=True)
+              for op,d in ops.most_common(15):print(f'{op}: {d/1000:.1f} ms ({100*d/max(total,1):.1f}%)',flush=True)
+              print(f'Profile matched {sum(x["node"] in nodes for x in ranked)}/{len(ranked)} eligible matrices; matched kernel time {100*matched/max(total,1):.1f}%',flush=True)
+              results=[]; base=statistics.median(rt)
+              report={'source_sha256':EXPECTED_SHA,'platform':'GitHub x86 CPU; not Android','baseline_seconds':rt,'operator_kernel_us':dict(ops),'top_nodes_kernel_us':nodes.most_common(30),'eligible_matrices':ranked,'profile_matched_kernel_fraction':matched/max(total,1),'results':results,'quality_gate_max_relative_l2':0.10,'desktop_speed_gate':1.84,'winner':None}
+              def save():Path('optimization-report.json').write_text(json.dumps(report,indent=2)+'\n')
+              save()
+              # Do not repeat the failed all-layer candidate. Try a bounded subset only.
+              n=len(ranked)
+              groups={}
+              for k in (2,4,8,12):
+                  if 0<k<n:
+                      groups[f'top-{k}']={x['node'] for x in ranked[:k]}
+              if n>=4:groups['large-only']={x['node'] for x in ranked if x['parameters']>=max(y['parameters'] for y in ranked)*0.75}
+              seen=set(); best=None
+              for label,allow in groups.items():
+                  if not allow or len(allow)>=n or frozenset(allow) in seen:continue
+                  seen.add(frozenset(allow)); path=Path('trial.onnx')
+                  try:
+                      info=convert(src,path,allow=allow)
+                      got,ct,_=evaluate(path,inputs); error=compare(reference,got)
+                      ratio=base/statistics.median(ct)
+                      row={'name':label,'quantized_nodes':len(info['selected']),'seconds':ct,'desktop_speed_ratio':ratio,'worst_relative_l2':error,'numerical_pass':error<=.10,'desktop_speed_pass':ratio>=1.84,'sha256':digest(path)}
+                      del got;gc.collect()
+                      print(json.dumps(row),flush=True)
+                      if row['numerical_pass'] and row['desktop_speed_pass'] and (best is None or ratio>best['desktop_speed_ratio']):
+                          import shutil
+                          shutil.copyfile(path,'Echoryn-optimized-candidate.onnx');best=row.copy();report['winner']=best
+                  except Exception as e:
+                      row={'name':label,'error':str(e),'numerical_pass':False,'desktop_speed_pass':False}; print(json.dumps(row),flush=True)
+                  finally:path.unlink(missing_ok=True)
+                  results.append(row);save()
+              # Only a research candidate, never an Android speed or listening-quality pass.
+              if best is None:print('NO CANDIDATE PASSED BOTH GATES. Original model retained.',flush=True)
+              else:print('DESKTOP CANDIDATE ONLY:',best,flush=True)
+              save()
+
           if __name__=='__main__': main()
-          PYCONVERT
-          python echoryn_quantize.py original.onnx Echoryn-HTDemucs6S-INT8-candidate.onnx
-      - name: Write conversion results to Summary
+          PYOPT
+          python echoryn_optimizer.py
+      - name: Record measured results
         if: always()
         shell: bash
         run: |
-          if test -f quantization-report.json; then
+          if test -f optimization-report.json; then
             python - <<'PYREPORT' >> "$GITHUB_STEP_SUMMARY"
           import json
-          r=json.load(open('quantization-report.json'))
-          print('## Demucs mixed precision conversion')
-          print('- Quantized MatMul nodes:', len(r['selected']))
-          print('- Desktop reference seconds:', r['reference_seconds'])
-          print('- Desktop candidate seconds:', r['candidate_seconds'])
-          print('- Worst relative output L2 error:', r['worst_relative_l2'])
-          print('- Numerical screen:', r['numerical_screen_pass'])
-          print('- Android speed, perceptual quality and playback are NOT verified.')
+          r=json.load(open('optimization-report.json'))
+          print('## Demucs operator analysis (desktop CPU only)')
+          print('Baseline seconds:', r['baseline_seconds'])
+          print('### Top operators by summed kernel time')
+          for op,d in sorted(r['operator_kernel_us'].items(),key=lambda x:-x[1])[:12]:
+              print(f'- {op}: {d/1000:.1f} ms')
+          print('### Candidate comparison')
+          for x in r['results']:print('-',json.dumps(x))
+          print('Winner:',r['winner'] or 'None; keep original')
+          print('No Android speed, playback or listening quality has been verified.')
           PYREPORT
           fi
-      - name: Publish candidate model and reproducible source only after numerical gate passes
+      - name: Publish analysis report (candidate only when both gates pass)
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          curl --fail --location --retry 3 'https://raw.githubusercontent.com/facebookresearch/demucs/main/LICENSE' -o DEMUCS-LICENSE.txt
-          cat > MODEL-NOTICE.txt <<'NOTICE'
-          HTDemucs 6S: Meta AI, Alexandre Defossez, Simon Rouard and contributors.
-          Source: https://github.com/facebookresearch/demucs
-          ONNX export: https://huggingface.co/Andremi/audioweb-models (MIT per model card).
-          Modified by Echoryn: selective dynamic INT8 constant MatMul operations.
-          Papers: Hybrid Transformers for Music Source Separation (ICASSP 2023);
-          Hybrid Spectrogram and Waveform Source Separation (ISMIR 2021 Workshop).
-          Experimental conversion candidate only; no Android speed or audio quality guarantee.
-          NOTICE
-          sha256sum Echoryn-HTDemucs6S-INT8-candidate.onnx > model.sha256
-          TAG="demucs-int8-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          gh release create "$TAG" Echoryn-HTDemucs6S-INT8-candidate.onnx model.sha256 quantization-report.json echoryn_quantize.py DEMUCS-LICENSE.txt MODEL-NOTICE.txt --repo "$GH_REPO" --title "Echoryn Demucs INT8 candidate ${GITHUB_RUN_ID}" --notes 'Experimental model only. Desktop numerical screen passed. Android performance and playback have not been verified.' --prerelease --latest=false --target "$GITHUB_SHA"
-          echo "[Conversion candidate and report]
-          (${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${TAG})" >> "$GITHUB_STEP_SUMMARY"
+          TAG="demucs-profile-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          files=(optimization-report.json echoryn_optimizer.py)
+          if test -f Echoryn-optimized-candidate.onnx; then
+            sha256sum Echoryn-optimized-candidate.onnx > model.sha256
+            curl --fail --location --retry 3 'https://raw.githubusercontent.com/facebookresearch/demucs/main/LICENSE' -o DEMUCS-LICENSE.txt
+            printf '%s\n' 'HTDemucs: Meta AI and contributors; export: https://huggingface.co/Andremi/audioweb-models ; experimental selective INT8 derivative by Echoryn. No device performance or listening quality verified.' > MODEL-NOTICE.txt
+            files+=(Echoryn-optimized-candidate.onnx model.sha256 DEMUCS-LICENSE.txt MODEL-NOTICE.txt)
+          fi
+          gh release create "$TAG" "${files[@]}" --repo "$GH_REPO" --title "Echoryn Demucs operator analysis $GITHUB_RUN_ID" --notes 'Desktop analysis only. Candidate, if present, passed synthetic numerical and desktop speed gates. Android performance not established.' --prerelease --latest=false --target "$GITHUB_SHA"
+          echo "[Open analysis report](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${TAG})" >> "$GITHUB_STEP_SUMMARY"
+
+
+
