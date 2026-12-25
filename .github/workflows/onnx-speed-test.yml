@@ -1,0 +1,202 @@
+name: Echoryn ONNX Speed Test
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  benchmark-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Create independent benchmark project
+        shell: bash
+        run: |
+          mkdir -p bench/app/src/main/java/com/sahith/echoryn/bench bench/app/src/main/assets
+          cd bench
+          cat > settings.gradle <<'GRADLE'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS); repositories { google(); mavenCentral() } }
+          rootProject.name = 'EchorynSpeedTest'
+          include ':app'
+          GRADLE
+          cat > app/build.gradle <<'GRADLE'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.sahith.echoryn.bench'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.sahith.echoryn.bench'
+                  minSdk 29
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+                  ndk { abiFilters 'arm64-v8a' }
+              }
+              androidResources { noCompress += ['onnx'] }
+              compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+          }
+          dependencies { implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.20.0' }
+          GRADLE
+          cat > gradle.properties <<'PROPS'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          PROPS
+          cat > app/src/main/AndroidManifest.xml <<'XML'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <application android:label="Echoryn Speed Test" android:allowBackup="false" android:theme="@android:style/Theme.Material.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true" android:configChanges="orientation|screenSize">
+                <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          XML
+          cat > app/src/main/java/com/sahith/echoryn/bench/MainActivity.java <<'JAVA'
+          package com.sahith.echoryn.bench;
+          import android.app.Activity;
+          import android.os.*;
+          import android.view.WindowManager;
+          import android.widget.*;
+          import ai.onnxruntime.*;
+          import ai.onnxruntime.providers.NNAPIFlags;
+          import java.io.*;
+          import java.nio.*;
+          import java.util.*;
+          import java.security.MessageDigest;
+          public class MainActivity extends Activity {
+              private TextView report;
+              private Button start;
+              private static final String SHA="761501fb6448709414eb4ce13d67dbd2866de165c94770c7d893d63b9ba0c2d1";
+              private volatile boolean running;
+              @Override public void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  LinearLayout root=new LinearLayout(this); root.setOrientation(1); root.setPadding(24,24,24,24);
+                  start=new Button(this); start.setText("RUN DEMUCS SPEED TEST"); root.addView(start);
+                  ScrollView scroll=new ScrollView(this); report=new TextView(this); report.setTextSize(16); scroll.addView(report); root.addView(scroll,new LinearLayout.LayoutParams(-1,0,1)); setContentView(root);
+                  report.setText("HTDemucs 6S | 3.9-second ONNX graph\nSynthetic input benchmark only. No song playback.\nDisconnect charging. Keep this screen open.\n");
+                  start.setOnClickListener(v->{if(running)return;running=true;start.setEnabled(false);new Thread(this::runTest,"demucs-bench").start();});
+              }
+              private void log(String s){runOnUiThread(()->report.append(s+"\n"));}
+              private void thermal() throws IOException {
+                  PowerManager p=(PowerManager)getSystemService(POWER_SERVICE);
+                  int t=p.getCurrentThermalStatus();
+                  if(t>=PowerManager.THERMAL_STATUS_SEVERE)throw new IOException("Severe thermal status "+t+"; stopped for safety");
+              }
+              private File model() throws Exception {
+                  File f=new File(getFilesDir(),"demucs.onnx");
+                  if(f.exists() && SHA.equals(digest(f)))return f;
+                  File tmp=new File(getFilesDir(),"demucs.tmp");
+                  try(InputStream in=getAssets().open("demucs.onnx");OutputStream out=new FileOutputStream(tmp)){byte[] buf=new byte[262144];int n;while((n=in.read(buf))!=-1)out.write(buf,0,n);}
+                  if(!SHA.equals(digest(tmp))){tmp.delete();throw new IOException("Model checksum mismatch");}
+                  if(f.exists()&&!f.delete())throw new IOException("Cannot replace model");
+                  if(!tmp.renameTo(f))throw new IOException("Cannot save model"); return f;
+              }
+              private String digest(File f)throws Exception{MessageDigest d=MessageDigest.getInstance("SHA-256");try(InputStream in=new FileInputStream(f)){byte[] b=new byte[262144];int n;while((n=in.read(b))!=-1)d.update(b,0,n);}StringBuilder h=new StringBuilder();for(byte x:d.digest())h.append(String.format(Locale.ROOT,"%02x",x&255));return h.toString();}
+              private FloatBuffer values(long[] shape){int count=1;for(long x:shape){if(x<=0)throw new IllegalArgumentException("Dynamic shape");count=Math.multiplyExact(count,Math.toIntExact(x));}FloatBuffer b=ByteBuffer.allocateDirect(Math.multiplyExact(count,4)).order(ByteOrder.nativeOrder()).asFloatBuffer();Random r=new Random(51);for(int i=0;i<count;i++)b.put((r.nextFloat()-.5f)*.1f);b.rewind();return b;}
+              private static class Stats {double cold,warm;Map<String,float[]> outputs=new HashMap<>();}
+              private Stats bench(File model,boolean nnapi)throws Exception{
+                  thermal();String label=nnapi?"NNAPI + ORT fallback":"ORT CPU";log("\n"+label+": loading session...");
+                  OrtEnvironment env=OrtEnvironment.getEnvironment();Stats st=new Stats();
+                  try(OrtSession.SessionOptions opt=new OrtSession.SessionOptions()){
+                      opt.setIntraOpNumThreads(4);opt.setInterOpNumThreads(1);opt.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
+                      if(nnapi)opt.addNnapi(EnumSet.of(NNAPIFlags.CPU_DISABLED));
+                      long t=SystemClock.elapsedRealtime();
+                      try(OrtSession session=env.createSession(model.getAbsolutePath(),opt)){
+                          log("Session init: "+(SystemClock.elapsedRealtime()-t)+" ms");
+                          Map<String,OnnxTensor> inputs=new HashMap<>();
+                          try{
+                              for(Map.Entry<String,NodeInfo> e:session.getInputInfo().entrySet()){
+                                  long[] sh=((TensorInfo)e.getValue().getInfo()).getShape();log(e.getKey()+" "+Arrays.toString(sh));inputs.put(e.getKey(),OnnxTensor.createTensor(env,values(sh),sh));
+                              }
+                              for(int i=0;i<2;i++){
+                                  thermal();t=SystemClock.elapsedRealtime();
+                                  try(OrtSession.Result res=session.run(inputs)){
+                                      double ms=SystemClock.elapsedRealtime()-t;
+                                      if(i==0)st.cold=ms;else st.warm=ms;
+                                      log((i==0?"First":"Warm")+" inference: "+ms+" ms");
+                                      for(Map.Entry<String,OnnxValue> e:res){
+                                          OnnxTensor tensor=(OnnxTensor)e.getValue();FloatBuffer fb=tensor.getFloatBuffer();float[] v=new float[fb.remaining()];fb.get(v);for(float x:v)if(!Float.isFinite(x))throw new IOException("Non-finite output");if(i==1)st.outputs.put(e.getKey(),v);
+                                      }
+                                  }
+                              }
+                          }finally{for(OnnxTensor x:inputs.values())x.close();}
+                      }
+                  }
+                  log("Warm graph-only speed gate (< 2925 ms): "+(st.warm<2925?"PASS":"FAIL"));return st;
+              }
+              private double compare(Stats a,Stats b)throws IOException{if(!a.outputs.keySet().equals(b.outputs.keySet()))throw new IOException("Different output names");double worst=0;for(String k:a.outputs.keySet()){float[] x=a.outputs.get(k),y=b.outputs.get(k);if(x.length!=y.length)throw new IOException("Different output shapes");double err=0,scale=0;for(int i=0;i<x.length;i++){err=Math.max(err,Math.abs((double)x[i]-y[i]));scale=Math.max(scale,Math.abs((double)x[i]));}worst=Math.max(worst,err/Math.max(1e-6,scale));}return worst;}
+              private void runTest(){try{thermal();log("Checking original model export hash...");File f=model();log("Model SHA-256 PASS");log("Available ORT providers: "+OrtEnvironment.getAvailableProviders());Stats cpu=bench(f,false);thermal();try{Stats acc=bench(f,true);double err=compare(cpu,acc);log(String.format(Locale.ROOT,"\nNNAPI speedup: %.2fx | relative max error %.6g",cpu.warm/Math.max(1,acc.warm),err));log("Numerical gate (<=0.001): "+(err<=.001?"PASS":"FAIL"));log("NNAPI requested does not prove NPU assignment.");}catch(Exception e){log("NNAPI unavailable/failed: "+e.getMessage());}log("\nDONE. Screenshot this report. Graph-only test; actual audio quality and playback latency not established.");}catch(Exception e){log("TEST STOPPED: "+e);}finally{running=false;runOnUiThread(()->start.setEnabled(true));}}
+          }
+          JAVA
+      - name: Fetch and verify phone-oriented HTDemucs six-stem export
+        shell: bash
+        run: |
+          curl --fail --location --retry 3 'https://huggingface.co/Andremi/audioweb-models/resolve/main/demucs_htdemucs_6s_s39_fp16w_ca.onnx' -o bench/app/src/main/assets/demucs.onnx
+          echo '761501fb6448709414eb4ce13d67dbd2866de165c94770c7d893d63b9ba0c2d1  bench/app/src/main/assets/demucs.onnx' | sha256sum -c -
+          cat > bench/app/src/main/assets/MODEL-NOTICE.txt <<'NOTICE'
+          HTDemucs by Meta AI (Alexandre Defossez, Simon Rouard and contributors).
+          Export: https://huggingface.co/Andremi/audioweb-models
+          Source and terms: https://github.com/facebookresearch/demucs
+          This benchmark uses an externally published FP16-storage, shorter-window export. Do not redistribute commercially without checking checkpoint-specific terms.
+          NOTICE
+      - name: Build standalone Android APK
+        shell: bash
+        run: |
+          sdkmanager 'platforms;android-34' 'build-tools;34.0.0'
+          cd bench
+          gradle --no-daemon :app:assembleDebug
+          cp app/build/outputs/apk/debug/app-debug.apk ../Echoryn-Speed-Test.apk
+          unzip -l ../Echoryn-Speed-Test.apk | grep 'assets/demucs.onnx'
+      - name: Publish to private repository release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "onnx-bench-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" Echoryn-Speed-Test.apk --title "Echoryn ONNX Speed Test ${GITHUB_RUN_ID}" --notes "Standalone synthetic inference benchmark; not a karaoke player." --prerelease --target "$GITHUB_SHA"
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
