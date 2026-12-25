@@ -12,6 +12,18 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - name: Set up Android SDK and command-line tools
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-34 build-tools;34.0.0'
+      - name: Verify Android SDK
+        shell: bash
+        run: |
+          command -v sdkmanager
+          sdkmanager --version
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:?Android SDK root missing}}"
+          test -f "$SDK_ROOT/platforms/android-34/android.jar"
+          test -x "$SDK_ROOT/build-tools/34.0.0/aapt"
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
@@ -149,27 +161,16 @@ jobs:
       - name: Build standalone Android APK
         shell: bash
         run: |
-          sdkmanager 'platforms;android-34' 'build-tools;34.0.0'
           cd bench
           gradle --no-daemon :app:assembleDebug
           cp app/build/outputs/apk/debug/app-debug.apk ../Echoryn-Speed-Test.apk
-          unzip -l ../Echoryn-Speed-Test.apk | grep 'assets/demucs.onnx'
+          python3 -c 'import zipfile; z=zipfile.ZipFile("../Echoryn-Speed-Test.apk"); assert "assets/demucs.onnx" in z.namelist(); print("ONNX MODEL PACKAGED")'
       - name: Publish to private repository release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           gh release create "onnx-bench-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" Echoryn-Speed-Test.apk --title "Echoryn ONNX Speed Test ${GITHUB_RUN_ID}" --notes "Standalone synthetic inference benchmark; not a karaoke player." --prerelease --target "$GITHUB_SHA"
-
-
-
-
-
-
-
-
-
-
 
 
 
