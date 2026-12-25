@@ -47,8 +47,8 @@ jobs:
                   applicationId 'com.sahith.echoryn.bench'
                   minSdk 29
                   targetSdk 34
-                  versionCode 1
-                  versionName '1.0'
+                  versionCode 2
+                  versionName '2.0'
                   ndk { abiFilters 'arm64-v8a' }
               }
               androidResources { noCompress += ['onnx'] }
@@ -76,7 +76,7 @@ jobs:
           import android.view.WindowManager;
           import android.widget.*;
           import ai.onnxruntime.*;
-          import ai.onnxruntime.providers.NNAPIFlags;
+          import android.util.JsonReader;
           import java.io.*;
           import java.nio.*;
           import java.util.*;
@@ -90,16 +90,16 @@ jobs:
                   super.onCreate(b);
                   getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                   LinearLayout root=new LinearLayout(this); root.setOrientation(1); root.setPadding(24,24,24,24);
-                  start=new Button(this); start.setText("RUN DEMUCS SPEED TEST"); root.addView(start);
+                  start=new Button(this); start.setText("RUN ARM SPEED TEST"); root.addView(start);
                   ScrollView scroll=new ScrollView(this); report=new TextView(this); report.setTextSize(16); scroll.addView(report); root.addView(scroll,new LinearLayout.LayoutParams(-1,0,1)); setContentView(root);
-                  report.setText("HTDemucs 6S | 3.9-second ONNX graph\nSynthetic input benchmark only. No song playback.\nDisconnect charging. Keep this screen open.\n");
+                  report.setText("HTDemucs 6S | 3.9-second ONNX graph\nCPU and XNNPACK tuning. Synthetic input only. No song playback.\nDisconnect charging. Keep this screen open.\n");
                   start.setOnClickListener(v->{if(running)return;running=true;start.setEnabled(false);new Thread(this::runTest,"demucs-bench").start();});
               }
               private void log(String s){runOnUiThread(()->report.append(s+"\n"));}
               private void thermal() throws IOException {
                   PowerManager p=(PowerManager)getSystemService(POWER_SERVICE);
                   int t=p.getCurrentThermalStatus();
-                  if(t>=PowerManager.THERMAL_STATUS_SEVERE)throw new IOException("Severe thermal status "+t+"; stopped for safety");
+                  if(t>=PowerManager.THERMAL_STATUS_SEVERE)throw new ThermalStop("Severe thermal status "+t+"; stopped for safety");
               }
               private File model() throws Exception {
                   File f=new File(getFilesDir(),"demucs.onnx");
@@ -112,39 +112,127 @@ jobs:
               }
               private String digest(File f)throws Exception{MessageDigest d=MessageDigest.getInstance("SHA-256");try(InputStream in=new FileInputStream(f)){byte[] b=new byte[262144];int n;while((n=in.read(b))!=-1)d.update(b,0,n);}StringBuilder h=new StringBuilder();for(byte x:d.digest())h.append(String.format(Locale.ROOT,"%02x",x&255));return h.toString();}
               private FloatBuffer values(long[] shape){int count=1;for(long x:shape){if(x<=0)throw new IllegalArgumentException("Dynamic shape");count=Math.multiplyExact(count,Math.toIntExact(x));}FloatBuffer b=ByteBuffer.allocateDirect(Math.multiplyExact(count,4)).order(ByteOrder.nativeOrder()).asFloatBuffer();Random r=new Random(51);for(int i=0;i<count;i++)b.put((r.nextFloat()-.5f)*.1f);b.rewind();return b;}
-              private static class Stats {double cold,warm;Map<String,float[]> outputs=new HashMap<>();}
-              private Stats bench(File model,boolean nnapi)throws Exception{
-                  thermal();String label=nnapi?"NNAPI + ORT fallback":"ORT CPU";log("\n"+label+": loading session...");
-                  OrtEnvironment env=OrtEnvironment.getEnvironment();Stats st=new Stats();
-                  try(OrtSession.SessionOptions opt=new OrtSession.SessionOptions()){
-                      opt.setIntraOpNumThreads(4);opt.setInterOpNumThreads(1);opt.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
-                      if(nnapi)opt.addNnapi(EnumSet.of(NNAPIFlags.CPU_DISABLED));
+              private static final double LIMIT=2925.0;
+              private static final class ThermalStop extends IOException {ThermalStop(String s){super(s);}}
+              private static final class Config {
+                  final int cpu,xnn;
+                  Config(int cpu,int xnn){this.cpu=cpu;this.xnn=xnn;}
+                  String label(){return xnn==0?"ORT CPU / "+cpu+" threads":"XNNPACK / "+xnn+" threads + ORT / "+cpu;}
+              }
+              private static final class Stats {
+                  final Config cfg; double cold,warm1,warm2,error; boolean correct;
+                  Map<String,float[]> outputs=new HashMap<>();
+                  Stats(Config c){cfg=c;}
+                  double worst(){return Math.max(warm1,warm2);}
+              }
+              private OrtSession.SessionOptions options(Config c)throws OrtException{
+                  OrtSession.SessionOptions o=new OrtSession.SessionOptions();
+                  try{
+                      o.setIntraOpNumThreads(c.cpu);o.setInterOpNumThreads(1);
+                      o.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
+                      // Do not let idle ORT workers compete with XNNPACK's own pool.
+                      o.addConfigEntry("session.intra_op.allow_spinning","0");
+                      o.addConfigEntry("session.inter_op.allow_spinning","0");
+                      if(c.xnn>0)o.addXnnpack(Collections.singletonMap("intra_op_num_threads",Integer.toString(c.xnn)));
+                      return o;
+                  }catch(OrtException|RuntimeException e){o.close();throw e;}
+              }
+              private Map<String,OnnxTensor> inputTensors(OrtEnvironment env,OrtSession session)throws Exception{
+                  Map<String,OnnxTensor> in=new LinkedHashMap<>();
+                  try{for(Map.Entry<String,NodeInfo> e:session.getInputInfo().entrySet()){
+                      long[] sh=((TensorInfo)e.getValue().getInfo()).getShape();in.put(e.getKey(),OnnxTensor.createTensor(env,values(sh),sh));
+                  }return in;}catch(Exception e){for(OnnxTensor t:in.values())t.close();throw e;}
+              }
+              private Stats bench(File model,Config c)throws Exception{
+                  thermal();log("\n"+c.label());
+                  OrtEnvironment env=OrtEnvironment.getEnvironment();Stats st=new Stats(c);
+                  try(OrtSession.SessionOptions opt=options(c)){
                       long t=SystemClock.elapsedRealtime();
                       try(OrtSession session=env.createSession(model.getAbsolutePath(),opt)){
                           log("Session init: "+(SystemClock.elapsedRealtime()-t)+" ms");
-                          Map<String,OnnxTensor> inputs=new HashMap<>();
+                          Map<String,OnnxTensor> inputs=inputTensors(env,session);
                           try{
-                              for(Map.Entry<String,NodeInfo> e:session.getInputInfo().entrySet()){
-                                  long[] sh=((TensorInfo)e.getValue().getInfo()).getShape();log(e.getKey()+" "+Arrays.toString(sh));inputs.put(e.getKey(),OnnxTensor.createTensor(env,values(sh),sh));
-                              }
-                              for(int i=0;i<2;i++){
-                                  thermal();t=SystemClock.elapsedRealtime();
+                              for(int i=0;i<3;i++){
+                                  thermal();long ns=SystemClock.elapsedRealtimeNanos();
                                   try(OrtSession.Result res=session.run(inputs)){
-                                      double ms=SystemClock.elapsedRealtime()-t;
-                                      if(i==0)st.cold=ms;else st.warm=ms;
-                                      log((i==0?"First":"Warm")+" inference: "+ms+" ms");
-                                      for(Map.Entry<String,OnnxValue> e:res){
-                                          OnnxTensor tensor=(OnnxTensor)e.getValue();FloatBuffer fb=tensor.getFloatBuffer();float[] v=new float[fb.remaining()];fb.get(v);for(float x:v)if(!Float.isFinite(x))throw new IOException("Non-finite output");if(i==1)st.outputs.put(e.getKey(),v);
+                                      double ms=(SystemClock.elapsedRealtimeNanos()-ns)/1e6;
+                                      if(i==0)st.cold=ms;else if(i==1)st.warm1=ms;else st.warm2=ms;
+                                      log(String.format(Locale.ROOT,"%s: %.1f ms",i==0?"First":"Warm "+i,ms));
+                                      // Preserve a complete output reference; validation is outside timed inference.
+                                      if(i==2)for(Map.Entry<String,OnnxValue> e:res){
+                                          FloatBuffer fb=((OnnxTensor)e.getValue()).getFloatBuffer();float[] v=new float[fb.remaining()];fb.get(v);
+                                          for(float x:v)if(!Float.isFinite(x))throw new IOException("Non-finite output");
+                                          st.outputs.put(e.getKey(),v);
                                       }
                                   }
+                                  thermal();
                               }
                           }finally{for(OnnxTensor x:inputs.values())x.close();}
                       }
                   }
-                  log("Warm graph-only speed gate (< 2925 ms): "+(st.warm<2925?"PASS":"FAIL"));return st;
+                  return st;
               }
-              private double compare(Stats a,Stats b)throws IOException{if(!a.outputs.keySet().equals(b.outputs.keySet()))throw new IOException("Different output names");double worst=0;for(String k:a.outputs.keySet()){float[] x=a.outputs.get(k),y=b.outputs.get(k);if(x.length!=y.length)throw new IOException("Different output shapes");double err=0,scale=0;for(int i=0;i<x.length;i++){err=Math.max(err,Math.abs((double)x[i]-y[i]));scale=Math.max(scale,Math.abs((double)x[i]));}worst=Math.max(worst,err/Math.max(1e-6,scale));}return worst;}
-              private void runTest(){try{thermal();log("Checking original model export hash...");File f=model();log("Model SHA-256 PASS");log("Available ORT providers: "+OrtEnvironment.getAvailableProviders());Stats cpu=bench(f,false);thermal();try{Stats acc=bench(f,true);double err=compare(cpu,acc);log(String.format(Locale.ROOT,"\nNNAPI speedup: %.2fx | relative max error %.6g",cpu.warm/Math.max(1,acc.warm),err));log("Numerical gate (<=0.001): "+(err<=.001?"PASS":"FAIL"));log("NNAPI requested does not prove NPU assignment.");}catch(Exception e){log("NNAPI unavailable/failed: "+e.getMessage());}log("\nDONE. Screenshot this report. Graph-only test; actual audio quality and playback latency not established.");}catch(Exception e){log("TEST STOPPED: "+e);}finally{running=false;runOnUiThread(()->start.setEnabled(true));}}
+              private double compare(Stats a,Stats b)throws IOException{
+                  if(!a.outputs.keySet().equals(b.outputs.keySet())||a.outputs.isEmpty())throw new IOException("Different/empty outputs");double worst=0;
+                  for(String k:a.outputs.keySet()){float[] x=a.outputs.get(k),y=b.outputs.get(k);if(x.length!=y.length)throw new IOException("Different output shapes");double err=0,scale=0;
+                      for(int i=0;i<x.length;i++){err=Math.max(err,Math.abs((double)x[i]-y[i]));scale=Math.max(scale,Math.abs((double)x[i]));}worst=Math.max(worst,err/Math.max(1e-6,scale));}
+                  return worst;
+              }
+              // Separate, untimed profiling run: provider registration alone is not proof of offload.
+              private void profile(File model,Config c)throws Exception{
+                  thermal();OrtEnvironment env=OrtEnvironment.getEnvironment();String path=null;
+                  try(OrtSession.SessionOptions opt=options(c)){
+                      opt.enableProfiling(new File(getCacheDir(),"ort-provider").getAbsolutePath());
+                      try(OrtSession session=env.createSession(model.getAbsolutePath(),opt)){
+                          Map<String,OnnxTensor> in=inputTensors(env,session);
+                          try{thermal();try(OrtSession.Result ignored=session.run(in)){}thermal();path=session.endProfiling();}
+                          finally{for(OnnxTensor t:in.values())t.close();}
+                      }
+                  }
+                  if(path==null)return;File f=new File(path);Map<String,Integer> counts=new TreeMap<>();
+                  try(JsonReader r=new JsonReader(new BufferedReader(new FileReader(f)))){
+                      r.beginArray();while(r.hasNext()){
+                          String cat="",name="",provider="";r.beginObject();while(r.hasNext()){
+                              String k=r.nextName();if(k.equals("cat"))cat=r.nextString();else if(k.equals("name"))name=r.nextString();
+                              else if(k.equals("args")){r.beginObject();while(r.hasNext()){String a=r.nextName();if(a.equals("provider"))provider=r.nextString();else r.skipValue();}r.endObject();}else r.skipValue();
+                          }r.endObject();if(cat.equals("Node")&&name.endsWith("_kernel_time")&&!provider.isEmpty())counts.merge(provider,1,Integer::sum);
+                      }r.endArray();
+                  }finally{f.delete();}
+                  log("XNNPACK candidate actual provider kernel events: "+counts);
+                  if(counts.keySet().stream().noneMatch(k->k.toLowerCase(Locale.ROOT).contains("xnnpack")))log("XNNPACK execution not confirmed by profile.");
+              }
+              private void runTest(){
+                  Stats best=null,bestXnn=null,reference=null;boolean complete=false;
+                  try{
+                      thermal();log("Checking same model export hash...");File f=model();log("Model SHA-256 PASS");
+                      log("Providers: "+OrtEnvironment.getAvailableProviders());log("CPU count: "+Runtime.getRuntime().availableProcessors());
+                      Config[] plan={new Config(4,0),new Config(2,4),new Config(1,8),new Config(2,0),new Config(8,0),new Config(2,2)};
+                      boolean hasXnn=OrtEnvironment.getAvailableProviders().toString().contains("XNNPACK");
+                      for(Config c:plan){
+                          if(c.xnn>0&&!hasXnn){log("XNNPACK not available; skipped "+c.label());continue;}
+                          thermal();try{
+                              Stats st=bench(f,c);
+                              if(reference==null){if(c.xnn!=0||c.cpu!=4)throw new IOException("CPU reference missing");reference=st;st.error=0;}
+                              else st.error=compare(reference,st);
+                              st.correct=st.error<=0.001;log(String.format(Locale.ROOT,"Worst warm: %.1f ms | rel error %.6g | numerical %s",st.worst(),st.error,st.correct?"PASS":"FAIL"));
+                              log("Graph-only gate (both warm < 2925 ms): "+(st.correct&&st.worst()<LIMIT?"PASS":"FAIL"));
+                              if(st!=reference)st.outputs.clear();
+                              if(st.correct){if(best==null||st.worst()<best.worst())best=st;if(c.xnn>0&&(bestXnn==null||st.worst()<bestXnn.worst()))bestXnn=st;}
+                          }catch(ThermalStop e){throw e;}catch(Exception e){log("Configuration failed: "+e.getMessage());if(reference==null)throw e;}
+                          // Give the scheduler a brief idle interval; never override thermal protection.
+                          Thread.sleep(1500);
+                      }
+                      complete=true;
+                      if(bestXnn!=null)try{profile(f,bestXnn.cfg);}catch(ThermalStop e){throw e;}catch(Exception e){log("Provider profiling unavailable: "+e.getMessage());}
+                  }catch(Exception e){log("TEST STOPPED: "+e);}finally{
+                      log("\n--- RESULT ---");
+                      if(best!=null){log("Fastest numerically passing: "+best.cfg.label());log(String.format(Locale.ROOT,"Worst warm %.1f ms | first %.1f ms",best.worst(),best.cold));log(String.format(Locale.ROOT,"Baseline speedup %.2fx | graph throughput %.2fx of audio hop",reference.worst()/Math.max(1,best.worst()),LIMIT/Math.max(1,best.worst())));log("3-second graph gate: "+(best.worst()<LIMIT&&best.cold<3000?"PASS":"FAIL"));}
+                      else log("No verified configuration.");
+                      log(complete?"All available configurations attempted.":"Partial test only; do not treat as a sustained pass.");
+                      log("Graph-only synthetic test. Audio quality, preprocessing and continuous playback latency NOT verified.");
+                      running=false;runOnUiThread(()->start.setEnabled(true));
+                  }
+              }
           }
           JAVA
       - name: Fetch and verify phone-oriented HTDemucs six-stem export
@@ -163,41 +251,14 @@ jobs:
         run: |
           cd bench
           gradle --no-daemon :app:assembleDebug
-          cp app/build/outputs/apk/debug/app-debug.apk ../Echoryn-Speed-Test.apk
-          python3 -c 'import zipfile; z=zipfile.ZipFile("../Echoryn-Speed-Test.apk"); assert "assets/demucs.onnx" in z.namelist(); print("ONNX MODEL PACKAGED")'
+          cp app/build/outputs/apk/debug/app-debug.apk ../Echoryn-ARM-Speed-Test.apk
+          python3 -c 'import zipfile; z=zipfile.ZipFile("../Echoryn-ARM-Speed-Test.apk"); assert "assets/demucs.onnx" in z.namelist(); print("ONNX MODEL PACKAGED")'
       - name: Publish to private repository release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh release create "onnx-bench-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" Echoryn-Speed-Test.apk --title "Echoryn ONNX Speed Test ${GITHUB_RUN_ID}" --notes "Standalone synthetic inference benchmark; not a karaoke player." --prerelease --target "$GITHUB_SHA"
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+          gh release create "onnx-arm-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" Echoryn-ARM-Speed-Test.apk --title "Echoryn ARM Speed Test ${GITHUB_RUN_ID}" --notes "Standalone synthetic inference benchmark; not a karaoke player." --prerelease --target "$GITHUB_SHA"
 
 
 
