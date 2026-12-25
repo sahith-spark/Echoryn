@@ -332,6 +332,126 @@ jobs:
                       karaoke.enabled &&
                       karaoke.running
                   )''')
+          # ECHORYN GLOBAL DEMUCS V1
+
+          replace(service, '''        // Another song: Karaoke goes off, and [syncKaraoke] below takes the cut out.
+                  if (AppSettings.karaokeEnabled.value && karaokeSongId != null && mediaItem?.mediaId != karaokeSongId) {
+                      AppSettings.karaokeEnabled.value = false
+                  }
+                  syncKaraoke()''', '''        karaokeSongId = if (AppSettings.karaokeEnabled.value) mediaItem?.mediaId else null
+                  syncKaraoke()''')
+
+          cache = APP / "playback/AudioCache.kt"
+
+          replace(cache, "    fun completeCopyOf(mediaId: String): CompleteCopy? {", '''    fun completePlaybackCopy(uri: Uri): CompleteCopy? {
+                  if (!::cache.isInitialized) return null
+                  return runCatching {
+                      val key = cacheKeyOf(uri)
+                      val metadata = cache.getContentMetadata(key)
+                      val origin = metadata.get(META_ORIGIN, null as String?)
+                      if (origin != Origin.YOUTUBE.name &&
+                          origin != Origin.JIOSAAVN.name) return null
+                      val length = ContentMetadata.getContentLength(metadata)
+                      if (length <= 0L || !cache.isCached(key, 0L, length)) return null
+                      val (extension, mime) = containerOf(key) ?: return null
+                      CompleteCopy(key, length, extension, mime)
+                  }.getOrNull()
+              }
+
+              fun completeCopyOf(mediaId: String): CompleteCopy? {''')
+
+          replace(service, "    private fun syncKaraoke() {", '''    private fun isDemucsOnline(item: MediaItem?): Boolean {
+                  val config = item?.localConfiguration ?: return false
+                  return config.drmConfiguration == null &&
+                      config.uri.scheme in setOf("bitchord", "http", "https")
+              }
+
+              private fun resolveDemucsUri(item: MediaItem): Uri? {
+                  resolveLocalUri(item.mediaId, item)?.let { return it }
+                  if (!isDemucsOnline(item)) return null
+                  val source = item.localConfiguration?.uri ?: return null
+                  val copy = AudioCache.completePlaybackCopy(source) ?: return null
+                  return Uri.Builder()
+                      .scheme("demucs-cache")
+                      .authority("audio")
+                      .appendQueryParameter("source", source.toString())
+                      .appendQueryParameter("key", copy.key)
+                      .appendQueryParameter("length", copy.length.toString())
+                      .build()
+              }
+
+              private fun syncKaraoke() {''')
+
+          replace(service, "val currentUri = item?.let { resolveLocalUri(it.mediaId, it) }",
+                  "val currentUri = item?.let { resolveDemucsUri(it) }")
+
+          replace(service, "exoPlayer.getMediaItemAt(nextIndex).let { resolveLocalUri(it.mediaId, it) }",
+                  "exoPlayer.getMediaItemAt(nextIndex).let { resolveDemucsUri(it) }")
+
+          replace(service, "val uri = exoPlayer.currentMediaItem?.let { resolveLocalUri(it.mediaId, it) }",
+                  "val uri = exoPlayer.currentMediaItem?.let { resolveDemucsUri(it) }")
+
+          replace(service, "uri == null -> KaraokeStatus.Failed",
+                  "uri == null -> if (isDemucsOnline(exoPlayer.currentMediaItem)) KaraokeStatus.Preparing else KaraokeStatus.Failed")
+
+          replace(service, 'uri.scheme != "file" && uri.scheme != "content" -> KaraokeStatus.Failed',
+                  'uri.scheme !in setOf("file", "content", "demucs-cache") -> KaraokeStatus.Failed')
+
+          replace(prep, 'it.scheme == "file" || it.scheme == "content"',
+                  'it.scheme in setOf("file", "content", "demucs-cache")')
+
+          replace(prep, "private suspend fun prepare(uri: Uri): State.Ready {", '''private suspend fun prepare(uri: Uri): State.Ready {
+                  if (uri.scheme != "demucs-cache") return prepareAudio(uri, uri)
+
+                  val source = Uri.parse(requireNotNull(uri.getQueryParameter("source")))
+                  val copy = requireNotNull(
+                      com.music.bitchord.playback.AudioCache.completePlaybackCopy(source)
+                  ) { "Audio cache no longer available" }
+
+                  check(copy.key == uri.getQueryParameter("key"))
+                  check(copy.length.toString() == uri.getQueryParameter("length"))
+
+                  val temporary = File.createTempFile(
+                      "demucs_audio_", "." + copy.extension, app.cacheDir
+                  )
+
+                  try {
+                      temporary.outputStream().use { output ->
+                          com.music.bitchord.playback.AudioCache.copyOut(copy, output) { _, _ -> }
+                      }
+                      check(temporary.length() == copy.length)
+                      return prepareAudio(uri, Uri.fromFile(temporary))
+                  } finally {
+                      temporary.delete()
+                  }
+              }
+
+              private suspend fun prepareAudio(uri: Uri, audioUri: Uri): State.Ready {''')
+
+          replace(prep, "val key = fingerprint(uri)",
+                  "val key = fingerprint(audioUri)")
+
+          replace(prep, "val result = separateWithRecovery(uri)",
+                  "val result = separateWithRecovery(uri, audioUri)")
+
+          replace(prep, "private suspend fun separateWithRecovery(uri: Uri):",
+                  "private suspend fun separateWithRecovery(uri: Uri, audioUri: Uri):")
+
+          replace(prep, "DemucsSeparationController.separate(context = app, uri = uri, gpu = gpu)",
+                  "DemucsSeparationController.separate(context = app, uri = audioUri, gpu = gpu)")
+
+          section(prep, "    private fun report(", "    private fun fail(", '''    private fun report(uri: Uri, message: String, force: Boolean = false) {
+                  if (requested.value.firstOrNull() == uri) {
+                      Log.i(TAG, message)
+                  }
+              }
+
+          ''')
+
+          replace(control, "val preparing = status == KaraokeStatus.Preparing",
+                  "val preparing = on && status == KaraokeStatus.Preparing")
+
+          print("GLOBAL DEMUCS INTEGRATION APPLIED")
           print("EVA PLAYBACK INTEGRATION GENERATED")
           PY
           git diff --check
