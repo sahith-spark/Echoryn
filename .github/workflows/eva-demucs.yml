@@ -1,680 +1,315 @@
-name: Echoryn Native Stable
 
-on:
-  workflow_dispatch:
+$ErrorActionPreference = "Stop"
 
-permissions:
-  contents: write
+$url = "https://raw.githubusercontent.com/sahith-spark/Echoryn/main/.github/workflows/eva-demucs.yml"
 
-concurrency:
-  group: echoryn-android
-  cancel-in-progress: true
+$s = (Invoke-WebRequest -Uri $url -UseBasicParsing).Content.Replace("`r`n", "`n")
 
-jobs:
-  integration:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-      - uses: android-actions/setup-android@v4
-        with:
-          packages: ''
-      - uses: gradle/actions/setup-gradle@v4
+if (-not $s.Contains("ECHORYN GLOBAL DEMUCS V1")) {
+    throw "Global Demucs update is missing"
+}
 
-      - name: Integrate Demucs playback and UI
+if ($s.Contains("ECHORYN PROGRESSIVE V1")) {
+    throw "Progressive update already installed"
+}
+
+$android = @'
+      - name: Apply Progressive Demucs Android Engine
         shell: bash
         run: |
           python3 <<'PY'
           from pathlib import Path
-          import re
-          APP = Path("app/src/main/java/com/music/bitchord")
-          UI = Path("sharedUi/src/jvmSharedMain/kotlin/com/music/bitchord/ui/player")
-          def clean(value):
-              return "\n".join(line.rstrip() for line in value.split("\n"))
-          def replace(path, old, new):
-              text = path.read_text(encoding="utf-8")
-              pattern = re.escape(old)
-              if old not in text and "\n" in old:
-                  pattern = r"\s+".join(re.escape(part) for part in re.split(r"\s+", old))
-              matches = list(re.finditer(pattern, text))
-              if len(matches) != 1:
-                  raise RuntimeError(f"{path}: expected one anchor, found {len(matches)}: {old[:100]}")
-              match = matches[0]
-              path.write_text(text[:match.start()] + clean(new) + text[match.end():], encoding="utf-8")
-              print("UPDATED:", path)
-          def section(path, start, end, replacement):
-              text = path.read_text(encoding="utf-8")
-              a = text.index(start)
-              b = text.index(end, a + len(start))
-              path.write_text(text[:a] + clean(replacement) + text[b:], encoding="utf-8")
-              print("UPDATED:", path)
 
-          mix = UI / "KaraokeMix.kt"
-          mix.write_text('''package com.music.bitchord.ui.player
+          # ECHORYN PROGRESSIVE V1
 
-          enum class KaraokeStem {
-              Vocals, Drums, Bass, Guitar, Piano, Other
-          }
+          base = Path("app/src/main/java/com/music/bitchord/playback")
+          folder = base / "demucs"
 
-          data class KaraokeMix(
-              val vocals: Float = 0f,
-              val drums: Float = 1f,
-              val bass: Float = 1f,
-              val other: Float = 1f,
-              val guitar: Float = 1f,
-              val piano: Float = 1f,
-          ) {
-              operator fun get(stem: KaraokeStem): Float =
-                  when (stem) {
-                      KaraokeStem.Vocals -> vocals
-                      KaraokeStem.Drums -> drums
-                      KaraokeStem.Bass -> bass
-                      KaraokeStem.Other -> other
-                      KaraokeStem.Guitar -> guitar
-                      KaraokeStem.Piano -> piano
-                  }
-              fun with(stem: KaraokeStem, level: Float): KaraokeMix =
-                  when (stem) {
-                      KaraokeStem.Vocals -> copy(vocals = level)
-                      KaraokeStem.Drums -> copy(drums = level)
-                      KaraokeStem.Bass -> copy(bass = level)
-                      KaraokeStem.Other -> copy(other = level)
-                      KaraokeStem.Guitar -> copy(guitar = level)
-                      KaraokeStem.Piano -> copy(piano = level)
-                  }
-          }
-          ''', encoding="utf-8")
+          def edit(path, old, new):
+              s = path.read_text(encoding="utf-8")
+              if s.count(old) != 1:
+                  raise RuntimeError(f"{path}: anchor mismatch: {old[:80]}")
+              path.write_text(s.replace(old, new, 1), encoding="utf-8")
 
-          settings = APP / "data/settings/AppSettings.kt"
-          replace(settings, "vocals = prefs.getFloat(KEY_KARAOKE_LEVEL, 0.2f)", "vocals = prefs.getFloat(KEY_KARAOKE_LEVEL, 0f)")
-          replace(settings, "other = prefs.getFloat(KEY_KARAOKE_OTHER, 1f).coerceIn(0f, 1f),",
-              '''other = prefs.getFloat(KEY_KARAOKE_OTHER, 1f).coerceIn(0f, 1f),
-                      guitar = prefs.getFloat("eva_guitar_level", 1f).coerceIn(0f, 1f),
-                      piano = prefs.getFloat("eva_piano_level", 1f).coerceIn(0f, 1f),''')
-          replace(settings, "com.music.bitchord.ui.player.KaraokeStem.Other -> KEY_KARAOKE_OTHER",
-              '''com.music.bitchord.ui.player.KaraokeStem.Other -> KEY_KARAOKE_OTHER
-                      com.music.bitchord.ui.player.KaraokeStem.Guitar -> "eva_guitar_level"
-                      com.music.bitchord.ui.player.KaraokeStem.Piano -> "eva_piano_level"''')
+          mixer = folder / "DemucsStemMixer.kt"
 
-          control = UI / "KaraokeControl.kt"
-          replace(control, "listOf(KaraokeStem.Vocals)", '''listOf(
-                              KaraokeStem.Vocals,
-                              KaraokeStem.Drums,
-                              KaraokeStem.Bass,
-                              KaraokeStem.Guitar,
-                              KaraokeStem.Piano,
-                              KaraokeStem.Other
-                          )''')
-          replace(control, "val label = stringResource(stem.label)", '''val label = when (stem) {
-                  KaraokeStem.Guitar -> "Guitar"
-                  KaraokeStem.Piano -> "Piano"
-                  else -> stringResource(stem.label)
-              }''')
-          replace(control, "KaraokeStem.Other -> Res.string.karaoke_stem_other", '''KaraokeStem.Other -> Res.string.karaoke_stem_other
-                  KaraokeStem.Guitar -> Res.string.karaoke_stem_other
-                  KaraokeStem.Piano -> Res.string.karaoke_stem_other''')
-          replace(control, "KaraokeStem.Other -> Icons.Rounded.Piano", '''KaraokeStem.Other -> Icons.Rounded.Piano
-                  KaraokeStem.Guitar -> BassIcon
-                  KaraokeStem.Piano -> Icons.Rounded.Piano''')
-          replace(control, '''Row(verticalAlignment = Alignment.CenterVertically) {
-                  ThinSlider(''', '''Row(verticalAlignment = Alignment.CenterVertically) {
-                  Text(
-                      label,
-                      fontSize = 10.sp,
-                      color = Color.White,
-                      modifier = Modifier.width(54.dp)
-                  )
-                  ThinSlider(''')
-          replace(control, "if (unsupported) explaining = true else settings.setKaraokeEnabled(!on)", '''if (unsupported) {
-                          explaining = true
-                      } else {
-                          if (!on) {
-                              settings.setKaraokeLevel(KaraokeStem.Vocals, 0f)
+          edit(mixer,
+              "private val gains = FloatArray(6) { 1f }",
+              """@Volatile
+              var availableFrames: Long = totalFrames
+                  private set
+
+              fun publishFrames(frames: Long) {
+                  require(frames in availableFrames..totalFrames)
+                  availableFrames = frames
+              }
+
+              private val gains = FloatArray(6) { 1f }""")
+
+          edit(mixer,
+              """if (
+                      start < 0.0 ||
+                      end >= totalFrames.toDouble()
+                  )""",
+              """val available = availableFrames
+                  if (
+                      start < 0.0 ||
+                      end >= available.toDouble() ||
+                      (available < totalFrames &&
+                       end >= (available - 1L).toDouble())
+                  )""")
+
+          edit(mixer,
+              "private fun openWave(",
+              """fun openGrowing(
+                      directory: File,
+                      frames: Long
+                  ): DemucsStemMixer {
+
+                      require(frames > 0L)
+                      require(frames <= Int.MAX_VALUE.toLong() / 4L)
+
+                      val bytes = frames * 4L
+
+                      val buffers = SOURCES.map { name ->
+                          val file = File(directory, "$name.wav.part")
+
+                          RandomAccessFile(file, "r").use { input ->
+                              require(input.length() == 44L + bytes)
+
+                              input.channel.map(
+                                  FileChannel.MapMode.READ_ONLY,
+                                  44L,
+                                  bytes
+                              ).order(ByteOrder.LITTLE_ENDIAN)
                           }
-                          settings.setKaraokeEnabled(!on)
-                      }''')
-          replace(control, "val preparing = on && status == KaraokeStatus.Preparing", "val preparing = status == KaraokeStatus.Preparing")
-          replace(control, "!on -> null", '''!on && preparing -> stringResource(Res.string.karaoke_preparing)
-                  !on -> null''')
+                      }.toTypedArray()
 
-          prep = APP / "playback/demucs/DemucsPreparation.kt"
-          replace(prep, "val frames: Long", '''val frames: Long,
-                      val mixer: DemucsStemMixer? = null''')
-          replace(prep, "val result = prepare(uri)", '''if (states.value[uri] is State.Ready) continue
-                          val prepared = prepare(uri)
-                          val result = prepared.copy(
-                              mixer = DemucsStemMixer.open(prepared.stems)
-                          )''')
-          replace(prep, '''check(
-                          cacheBytes() < MAX_CACHE
-                      )''', '''trimCache(MAX_CACHE - 1L)
-                      check(
-                          cacheBytes() < MAX_CACHE
-                      )''')
-          replace(prep, '''check(
-                              cacheBytes() + bytes <= MAX_CACHE
-                          )''', '''trimCache(MAX_CACHE - bytes)
-                          check(
-                              cacheBytes() + bytes <= MAX_CACHE
-                          )''')
-          replace(prep, "private fun cacheBytes(): Long {", '''private fun trimCache(target: Long) {
-                  val pinned = states.value.values
-                      .filterIsInstance<State.Ready>()
-                      .map { it.directory }
-                      .toSet()
-                  val candidates = root.listFiles()
-                      .orEmpty()
-                      .filter { it.isDirectory && it !in pinned }
-                      .sortedBy { it.lastModified() }
-                  for (directory in candidates) {
-                      if (cacheBytes() <= target) break
-                      directory.deleteRecursively()
-                  }
-              }
-              private fun cacheBytes(): Long {''')
-
-          processor = APP / "playback/KaraokeProcessor.kt"
-          replace(processor, "class KaraokeProcessor {", '''class KaraokeProcessor {
-              @Volatile
-              var demucsMode = false
-              @Volatile
-              var demucsLevels = FloatArray(6) { 1f }
-              @Volatile
-              private var demucsMixer:
-                  com.music.bitchord.playback.demucs.DemucsStemMixer? = null
-              private val unityLevels = FloatArray(6) { 1f }
-              fun setDemucsMixer(
-                  mixer: com.music.bitchord.playback.demucs.DemucsStemMixer?
-              ) {
-                  if (demucsMixer !== mixer) {
-                      demucsMixer = mixer
-                      pastBoundary = false
-                  }
-              }
-          ''')
-          replace(processor, "val frames = block.frameCount", '''val frames = block.frameCount
-                  if (demucsMode) {
-                      cut = null
-                      fastCut = null
-                      running = false
-                      if (
-                          channels != 2 ||
-                          sampleRate <= 0 ||
-                          frames <= 0 ||
-                          blockTrackUs == C.TIME_UNSET ||
-                          pastBoundary
-                      ) return
-                      val mixer = demucsMixer ?: return
-                      running = mixer.mix(
-                          samples = block.samples,
-                          frameCount = frames,
-                          sampleRate = sampleRate,
-                          trackUs = blockTrackUs,
-                          levels = if (enabled) demucsLevels else unityLevels
-                      )
-                      return
-                  }''')
-          replace(processor, "fun flush() {", """fun flush() {
-                  demucsMixer?.reset()""")
-          replace(processor, "fun reset() {", """fun reset() {
-                  demucsMixer?.reset()""")
-
-          service = APP / "playback/PlaybackService.kt"
-          replace(service, "private val karaokeMasks by lazy { KaraokeMasks(this) }", '''private val karaokeMasks by lazy { KaraokeMasks(this) }
-              private val demucsPreparation by lazy {
-                  com.music.bitchord.playback.demucs.DemucsPreparation(this)
-              }''')
-          section(service, "    private fun syncKaraoke() {", "    /**\n     * The song Karaoke was switched on for.", '''    private fun syncKaraoke() {
-                  val exoPlayer = player ?: return
-                  val feature = AppSettings.karaokeFeature.value
-                  val on = feature && AppSettings.karaokeEnabled.value
-                  val active = activeKaraoke()
-                  val spare = if (active === karaokeA) karaokeB else karaokeA
-                  spare.enabled = false
-                  spare.demucsMode = true
-                  spare.setDemucsMixer(null)
-                  active.demucsMode = true
-                  active.fastMode = false
-                  val item = exoPlayer.currentMediaItem
-                  val currentUri = item?.let { resolveLocalUri(it.mediaId, it) }
-                  val nextIndex = exoPlayer.nextMediaItemIndex
-                  val nextUri =
-                      if (nextIndex in 0 until exoPlayer.mediaItemCount) {
-                          exoPlayer.getMediaItemAt(nextIndex).let { resolveLocalUri(it.mediaId, it) }
-                      } else null
-                  demucsPreparation.follow(feature, currentUri, nextUri)
-                  if (!feature) {
-                      active.enabled = false
-                      active.setDemucsMixer(null)
-                      karaokeSongId = null
-                      return
-                  }
-                  val ready = currentUri?.let { demucsPreparation.ready(it) }
-                  active.setDemucsMixer(ready?.mixer)
-                  val mix = AppSettings.karaokeMix.value
-                  active.demucsLevels = floatArrayOf(
-                      mix.drums, mix.bass, mix.other, mix.vocals, mix.guitar, mix.piano
-                  )
-                  active.enabled = on
-                  if (on && karaokeSongId == null) {
-                      karaokeSongId = item?.mediaId
-                  } else if (!on) {
-                      karaokeSongId = null
-                  }
-              }
-
-          ''')
-          section(service, "    private fun publishKaraoke() {", "    /** Automix's DSP analyzer", '''    private fun publishKaraoke() {
-                  val exoPlayer = player ?: return
-                  if (!AppSettings.karaokeFeature.value) {
-                      AppSettings.karaokeStatus.value = KaraokeStatus.Off
-                      return
-                  }
-                  val on = AppSettings.karaokeEnabled.value
-                  val uri = exoPlayer.currentMediaItem?.let { resolveLocalUri(it.mediaId, it) }
-                  val state = uri?.let { demucsPreparation.states.value[it] }
-                  if (!on) {
-                      karaokeSilentTicks = 0
-                      AppSettings.karaokeStatus.value =
-                          if (
-                              uri != null &&
-                              (uri.scheme == "file" || uri.scheme == "content") &&
-                              (state == null ||
-                               state is com.music.bitchord.playback.demucs.DemucsPreparation.State.Preparing)
-                          ) KaraokeStatus.Preparing
-                          else KaraokeStatus.Off
-                      return
-                  }
-                  val ready = state is com.music.bitchord.playback.demucs.DemucsPreparation.State.Ready
-                  karaokeSilentTicks =
-                      if (ready && exoPlayer.isPlaying && !activeKaraoke().running)
-                          karaokeSilentTicks + 1 else 0
-                  AppSettings.karaokeStatus.value = when {
-                      uri == null -> KaraokeStatus.Failed
-                      uri.scheme != "file" && uri.scheme != "content" -> KaraokeStatus.Failed
-                      state is com.music.bitchord.playback.demucs.DemucsPreparation.State.Failed -> KaraokeStatus.Failed
-                      !ready -> KaraokeStatus.Preparing
-                      karaokeSilentTicks > 2 -> KaraokeStatus.NotOnThisOutput
-                      activeKaraoke().running -> KaraokeStatus.Singing
-                      else -> KaraokeStatus.Preparing
-                  }
-              }
-
-          ''')
-          section(service, "        // Karaoke on and off,", "        // Signing in or out adds or removes Like", '''        scope.launch {
-                      combine(
-                          AppSettings.karaokeEnabled,
-                          AppSettings.karaokeMix
-                      ) { _, _ -> Unit }.collectLatest {
-                          syncKaraoke()
-                      }
-                  }
-                  scope.launch {
-                      while (isActive) {
-                          syncKaraoke()
-                          publishKaraoke()
-                          delay(KARAOKE_TICK_MS)
+                      return DemucsStemMixer(
+                          buffers,
+                          frames
+                      ).also {
+                          it.availableFrames = 0L
                       }
                   }
 
-          ''')
-          replace(service, "override fun onDestroy() {", '''override fun onDestroy() {
-                  demucsPreparation.close()''')
-          chain = APP / "playback/audio/DspChain.kt"
-          replace(chain, '''echoEngaged = transition.isEchoing,
-                  )''', '''echoEngaged = transition.isEchoing,
-                  ) || (
-                      karaoke.demucsMode &&
-                      karaoke.enabled &&
-                      karaoke.running
-                  )''')
-          # ECHORYN GLOBAL DEMUCS V1
+                  private fun openWave(""")
 
-          replace(service, '''        // Another song: Karaoke goes off, and [syncKaraoke] below takes the cut out.
-                  if (AppSettings.karaokeEnabled.value && karaokeSongId != null && mediaItem?.mediaId != karaokeSongId) {
-                      AppSettings.karaokeEnabled.value = false
-                  }
-                  syncKaraoke()''', '''        karaokeSongId = if (AppSettings.karaokeEnabled.value) mediaItem?.mediaId else null
-                  syncKaraoke()''')
+          controller = folder / "DemucsSeparationController.kt"
 
-          cache = APP / "playback/AudioCache.kt"
+          edit(controller,
+              "gpu: Boolean = true,\n        onProgress:",
+              """gpu: Boolean = true,
+                  onPartial: (DemucsStemMixer) -> Unit = {},
+                  onProgress:""")
 
-          replace(cache, "    fun completeCopyOf(mediaId: String): CompleteCopy? {", '''    fun completePlaybackCopy(uri: Uri): CompleteCopy? {
-                  if (!::cache.isInitialized) return null
-                  return runCatching {
-                      val key = cacheKeyOf(uri)
-                      val metadata = cache.getContentMetadata(key)
-                      val origin = metadata.get(META_ORIGIN, null as String?)
-                      if (origin != Origin.YOUTUBE.name &&
-                          origin != Origin.JIOSAAVN.name) return null
-                      val length = ContentMetadata.getContentLength(metadata)
-                      if (length <= 0L || !cache.isCached(key, 0L, length)) return null
-                      val (extension, mime) = containerOf(key) ?: return null
-                      CompleteCopy(key, length, extension, mime)
-                  }.getOrNull()
-              }
+          edit(controller,
+              "NativeEngine.separate(\n",
+              """val totalFrames = prepared.length() / 8L
 
-              fun completeCopyOf(mediaId: String): CompleteCopy? {''')
+                          var progressiveMixer: DemucsStemMixer? = null
 
-          replace(service, "    private fun syncKaraoke() {", '''    private fun isDemucsOnline(item: MediaItem?): Boolean {
-                  val config = item?.localConfiguration ?: return false
-                  return config.drmConfiguration == null &&
-                      config.uri.scheme in setOf("bitchord", "http", "https")
-              }
-
-              private fun resolveDemucsUri(item: MediaItem): Uri? {
-                  resolveLocalUri(item.mediaId, item)?.let { return it }
-                  if (!isDemucsOnline(item)) return null
-                  val source = item.localConfiguration?.uri ?: return null
-                  val copy = AudioCache.completePlaybackCopy(source) ?: return null
-                  return Uri.Builder()
-                      .scheme("demucs-cache")
-                      .authority("audio")
-                      .appendQueryParameter("source", source.toString())
-                      .appendQueryParameter("key", copy.key)
-                      .appendQueryParameter("length", copy.length.toString())
-                      .build()
-              }
-
-              private fun syncKaraoke() {''')
-
-          replace(service, "val currentUri = item?.let { resolveLocalUri(it.mediaId, it) }",
-                  "val currentUri = item?.let { resolveDemucsUri(it) }")
-
-          replace(service, "exoPlayer.getMediaItemAt(nextIndex).let { resolveLocalUri(it.mediaId, it) }",
-                  "exoPlayer.getMediaItemAt(nextIndex).let { resolveDemucsUri(it) }")
-
-          replace(service, "val uri = exoPlayer.currentMediaItem?.let { resolveLocalUri(it.mediaId, it) }",
-                  "val uri = exoPlayer.currentMediaItem?.let { resolveDemucsUri(it) }")
-
-          replace(service, "uri == null -> KaraokeStatus.Failed",
-                  "uri == null -> if (isDemucsOnline(exoPlayer.currentMediaItem)) KaraokeStatus.Preparing else KaraokeStatus.Failed")
-
-          replace(service, 'uri.scheme != "file" && uri.scheme != "content" -> KaraokeStatus.Failed',
-                  'uri.scheme !in setOf("file", "content", "demucs-cache") -> KaraokeStatus.Failed')
-
-          replace(prep, 'it.scheme == "file" || it.scheme == "content"',
-                  'it.scheme in setOf("file", "content", "demucs-cache")')
-
-          replace(prep, "private suspend fun prepare(uri: Uri): State.Ready {", '''private suspend fun prepare(uri: Uri): State.Ready {
-                  if (uri.scheme != "demucs-cache") return prepareAudio(uri, uri)
-
-                  val source = Uri.parse(requireNotNull(uri.getQueryParameter("source")))
-                  val copy = requireNotNull(
-                      com.music.bitchord.playback.AudioCache.completePlaybackCopy(source)
-                  ) { "Audio cache no longer available" }
-
-                  check(copy.key == uri.getQueryParameter("key"))
-                  check(copy.length.toString() == uri.getQueryParameter("length"))
-
-                  val temporary = File.createTempFile(
-                      "demucs_audio_", "." + copy.extension, app.cacheDir
-                  )
-
-                  try {
-                      temporary.outputStream().use { output ->
-                          com.music.bitchord.playback.AudioCache.copyOut(copy, output) { _, _ -> }
-                      }
-                      check(temporary.length() == copy.length)
-                      return prepareAudio(uri, Uri.fromFile(temporary))
-                  } finally {
-                      temporary.delete()
-                  }
-              }
-
-              private suspend fun prepareAudio(uri: Uri, audioUri: Uri): State.Ready {''')
-
-          replace(prep, "val key = fingerprint(uri)",
-                  "val key = fingerprint(audioUri)")
-
-          replace(prep, "val result = separateWithRecovery(uri)",
-                  "val result = separateWithRecovery(uri, audioUri)")
-
-          replace(prep, "private suspend fun separateWithRecovery(uri: Uri):",
-                  "private suspend fun separateWithRecovery(uri: Uri, audioUri: Uri):")
-
-          replace(prep, "DemucsSeparationController.separate(context = app, uri = uri, gpu = gpu)",
-                  "DemucsSeparationController.separate(context = app, uri = audioUri, gpu = gpu)")
-
-          section(prep, "    private fun report(", "    private fun fail(", '''    private fun report(uri: Uri, message: String, force: Boolean = false) {
-                  if (requested.value.firstOrNull() == uri) {
-                      Log.i(TAG, message)
-                  }
-              }
-
-          ''')
-
-          replace(control, "val preparing = status == KaraokeStatus.Preparing",
-                  "val preparing = on && status == KaraokeStatus.Preparing")
-
-          print("GLOBAL DEMUCS INTEGRATION APPLIED")
-          print("EVA PLAYBACK INTEGRATION GENERATED")
-          PY
-          git diff --check
-          mkdir -p output
-          git diff > output/EVA-Integration.patch
-
-      - name: Apply Echoryn identity
-        shell: bash
-        run: |
-          python3 <<'ECHORYN_BRANDING'
-          from pathlib import Path
-          import os, re, json, xml.etree.ElementTree as ET
-          root=Path('.')
-          app=root/'app'
-          res=app/'src/main/res'
-          repo=os.environ.get('GITHUB_REPOSITORY','sahith-spark/Echoryn')
-          assert re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repo), 'Invalid repository'
-          def replace_one(path,old,new):
-              s=path.read_text(encoding='utf-8')
-              if s.count(old)!=1: raise SystemExit(f'{path}: expected one anchor: {old[:80]}')
-              path.write_text(s.replace(old,new,1),encoding='utf-8')
-          def write(path,content):
-              path.parent.mkdir(parents=True,exist_ok=True)
-              path.write_text(content,encoding='utf-8')
-          # Only app IDs change; namespace/class names/JNI signatures are deliberately preserved.
-          gradle=app/'build.gradle.kts'
-          replace_one(gradle,'applicationId = "com.music.bitchord"','applicationId = "com.sahith.echoryn"')
-          replace_one(gradle,'applicationId = "com.dev.bitchord"','applicationId = "com.sahith.echoryn.dev"')
-          replace_one(gradle,'resValue("string", "app_name", "BitChord Dev")','resValue("string", "app_name", "Echoryn")')
-          # The dev manifest overrides the main application label with a literal.
-          replace_one(app/'src/dev/AndroidManifest.xml','android:label="BitChord Dev"','android:label="@string/app_name"')
-          replace_one(root/'settings.gradle.kts','rootProject.name = "BitChord"','rootProject.name = "Echoryn"')
-          # App name across locales. Other localization text stays intact for the first build.
-          for p in res.glob('values*/strings.xml'):
-              s=p.read_text(encoding='utf-8')
-              s=re.sub(r'(<string\s+name="app_name"[^>]*>)[^<]*(</string>)',r'\g<1>Echoryn\g<2>',s)
-              p.write_text(s,encoding='utf-8')
-          assert '<string name="app_name">Echoryn</string>' in (res/'values/strings.xml').read_text()
-          # Keep all existing icon resource IDs (the settings code depends on them).
-          # Replace adaptive icon definitions; their existing legacy rasters will not be
-          # selected on the supported Android 8+ devices when anydpi is available.
-          FOREGROUND='<?xml version="1.0" encoding="utf-8"?>\n<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">\n    <path android:pathData="M28,41 C39,41 42,29 54,29 C66,29 69,41 80,41" android:fillColor="#00000000" android:strokeColor="#78F4EC" android:strokeWidth="6" android:strokeLineCap="round" android:strokeLineJoin="round"/>\n    <path android:pathData="M28,54 C39,54 42,42 54,42 C66,42 69,54 80,54" android:fillColor="#00000000" android:strokeColor="#32CADF" android:strokeWidth="6" android:strokeLineCap="round" android:strokeLineJoin="round"/>\n    <path android:pathData="M28,67 C39,67 42,55 54,55 C66,55 69,67 80,67" android:fillColor="#00000000" android:strokeColor="#6C8CFF" android:strokeWidth="6" android:strokeLineCap="round" android:strokeLineJoin="round"/>\n    <path android:fillColor="#78F4EC" android:pathData="M78,76 A3,3 0,1 1,72 76 A3,3 0,1 1,78 76 Z"/>\n</vector>\n'
-          MONO='<?xml version="1.0" encoding="utf-8"?>\n<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">\n    <path android:pathData="M28,41 C39,41 42,29 54,29 C66,29 69,41 80,41" android:fillColor="#00000000" android:strokeColor="#FFFFFFFF" android:strokeWidth="6" android:strokeLineCap="round" android:strokeLineJoin="round"/>\n    <path android:pathData="M28,54 C39,54 42,42 54,42 C66,42 69,54 80,54" android:fillColor="#00000000" android:strokeColor="#FFFFFFFF" android:strokeWidth="6" android:strokeLineCap="round" android:strokeLineJoin="round"/>\n    <path android:pathData="M28,67 C39,67 42,55 54,55 C66,55 69,67 80,67" android:fillColor="#00000000" android:strokeColor="#FFFFFFFF" android:strokeWidth="6" android:strokeLineCap="round" android:strokeLineJoin="round"/>\n    <path android:fillColor="#FFFFFFFF" android:pathData="M78,76 A3,3 0,1 1,72 76 A3,3 0,1 1,78 76 Z"/>\n</vector>\n'
-          BACKGROUND='<?xml version="1.0" encoding="utf-8"?>\n<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle"><solid android:color="#0B1428"/></shape>\n'
-          ADAPTIVE='<?xml version="1.0" encoding="utf-8"?>\n<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android"><background android:drawable="@drawable/echoryn_icon_background"/><foreground android:drawable="@drawable/echoryn_icon_foreground"/><monochrome android:drawable="@drawable/echoryn_icon_monochrome"/></adaptive-icon>\n'
-          SVG='<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 108 108"><rect x="2" y="2" width="104" height="104" rx="24" fill="#0B1428"/><path d="M28,41 C39,41 42,29 54,29 C66,29 69,41 80,41" fill="none" stroke="#78F4EC" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/><path d="M28,54 C39,54 42,42 54,42 C66,42 69,54 80,54" fill="none" stroke="#32CADF" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/><path d="M28,67 C39,67 42,55 54,55 C66,55 69,67 80,67" fill="none" stroke="#6C8CFF" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/><circle cx="75" cy="76" r="3" fill="#78F4EC"/></svg>'
-          write(res/'drawable/echoryn_icon_foreground.xml',FOREGROUND)
-          write(res/'drawable/echoryn_icon_monochrome.xml',MONO)
-          write(res/'drawable/echoryn_icon_background.xml',BACKGROUND)
-          icons=res/'mipmap-anydpi'
-          assert (icons/'ic_launcher.xml').is_file(), 'Launcher layout changed upstream'
-          for p in icons.glob('*.xml'):
-              if '<adaptive-icon' in p.read_text(encoding='utf-8'):
-                  write(p,ADAPTIVE)
-          for p in [res/'drawable/echoryn_icon_foreground.xml',res/'drawable/echoryn_icon_monochrome.xml',res/'drawable/echoryn_icon_background.xml',icons/'ic_launcher.xml']:
-              ET.parse(p)
-          # Keep settings icon previews consistent: use the new launcher resource for preview.
-          icon_code=app/'src/main/java/com/music/bitchord/AppIcon.kt'
-          s=icon_code.read_text(encoding='utf-8')
-          s=re.sub(r'R\.mipmap\.ic_[a-z0-9_]+_foreground', 'R.mipmap.ic_launcher', s)
-          write(icon_code,s)
-          # Direct releases to our new repository; do not offer upstream BitChord APK updates.
-          update=app/'src/main/java/com/music/bitchord/data/AppUpdateChecker.kt'
-          replace_one(update,'private val RELEASE_REPOS = listOf("TeamBitChord/BitChord", "kushagrasinghx/BitChord")',f'private val RELEASE_REPOS = listOf("{repo}")')
-          s=gradle.read_text(encoding='utf-8')
-          assert s.count('BitChord-')>=1
-          s=s.replace('\\"BitChord-\\"','\\"Echoryn-\\"',1)
-          assert 'Echoryn-' in s, 'Update APK prefix not replaced'
-          write(gradle,s)
-          # Keep original upstream author link; add truthful new maintainer identity.
-          settings=app/'src/main/java/com/music/bitchord/ui/screens/SettingsSheet.kt'
-          old='withLink(LinkAnnotation.Url("https://github.com/kushagrasinghx/BitChord", linkStyles)) {'
-          new='append("Echoryn • Maintainer: Sahith\\n")\n                withLink(LinkAnnotation.Url("https://github.com/'+repo+'", linkStyles)) {\n                    append("Echoryn source")\n                }\n                append("  ")\n                '+old
-          replace_one(settings,old,new)
-          replace_one(settings,'append("Developer")','append("Upstream developer")')
-          write(root/'ECHORYN-NOTICE.md',"""# Echoryn — modified Android music player
-          Maintainer of this derivative: Sahith.
-          Based on BitChord (TeamBitChord and original contributors), GPL-3.0. Original copyright and license notices are retained. This is not an official BitChord release.
-          Native separation: StemDeck/Demucs engine by its upstream authors, original HTDemucs 6S weights. See bundled notices and original source links. The brand identity and changes in this build do not imply authorship of upstream code or models.
-          Release source must include the corresponding modified source, build scripts and applicable licenses. No guarantee of trademark availability or third-party service compatibility.
+                          NativeEngine.separate(
           """)
-          write(root/'branding/echoryn-logo.svg',SVG)
-          write(root/'output/Echoryn-logo.svg',SVG)
-          write(root/'output/Echoryn-NOTICE.md',(root/'ECHORYN-NOTICE.md').read_text())
-          print('ECHORYN BRANDING APPLIED; original code namespace and JNI class retained')
-          ECHORYN_BRANDING
-          git diff --check
-          git diff > output/Echoryn-Integration.patch
 
-      - name: Install native build tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ninja-build cmake g++ libvulkan-dev mesa-vulkan-drivers glslang-tools
-          sdkmanager "ndk;27.2.12479018"
+          edit(controller,
+              """val elapsed = (SystemClock.elapsedRealtime() - started) / 1000L""",
+              """val published = stage.substringAfter(
+                                      "Separating stems|frames=", ""
+                                  ).toLongOrNull()
 
-      - name: Fetch pinned Demucs engine
-        run: |
-          git clone https://github.com/jPaauwe/demucs-android.git "$RUNNER_TEMP/demucs"
-          git -C "$RUNNER_TEMP/demucs" checkout f4bc42b6c209beea2aa4a04d37c75cd06b0c90d2
-          git -C "$RUNNER_TEMP/demucs" submodule update --init --recursive
+                                  if (published != null &&
+                                      published in 1L..totalFrames
+                                  ) {
+                                      val partial = progressiveMixer
+                                          ?: runCatching {
+                                              DemucsStemMixer.openGrowing(
+                                                  output,
+                                                  totalFrames
+                                              )
+                                          }.getOrNull()
 
-      - name: Verify original native engine
+                                      if (partial != null) {
+                                          progressiveMixer = partial
+                                          if (published >= partial.availableFrames) {
+                                              partial.publishFrames(published)
+                                              onPartial(partial)
+                                          }
+                                      }
+                                  }
+
+                                  val elapsed = (SystemClock.elapsedRealtime() - started) / 1000L""")
+
+          prep = folder / "DemucsPreparation.kt"
+
+          edit(prep,
+              "data class Preparing(val progress: Float, val stage: String) : State",
+              """data class Preparing(
+                      val progress: Float,
+                      val stage: String,
+                      val mixer: DemucsStemMixer? = null
+                  ) : State""")
+
+          edit(prep,
+              """suspend fun attempt(gpu: Boolean): DemucsSeparationController.Result {
+                      stage = "Initializing"
+                      fraction = 0f""",
+              """suspend fun attempt(gpu: Boolean): DemucsSeparationController.Result {
+                      stage = "Initializing"
+                      fraction = 0f
+                      var partial: DemucsStemMixer? = null
+                      publish(uri, State.Preparing(0f, stage))""")
+
+          edit(prep,
+              "DemucsSeparationController.separate(context = app, uri = audioUri, gpu = gpu)",
+              """DemucsSeparationController.separate(
+                          context = app,
+                          uri = audioUri,
+                          gpu = gpu,
+                          onPartial = { partial = it }
+                      )""")
+
+          edit(prep,
+              'State.Preparing(progress.coerceIn(0f, 1f), "$backend: $label")',
+              'State.Preparing(progress.coerceIn(0f, 1f), "$backend: $label", partial)')
+
+          service = base / "PlaybackService.kt"
+
+          edit(service,
+              """val ready = currentUri?.let { demucsPreparation.ready(it) }
+                  active.setDemucsMixer(ready?.mixer)""",
+              """val state = currentUri?.let {
+                      demucsPreparation.states.value[it]
+                  }
+
+                  val mixer = when (state) {
+                      is com.music.bitchord.playback.demucs.DemucsPreparation.State.Ready ->
+                          state.mixer
+                      is com.music.bitchord.playback.demucs.DemucsPreparation.State.Preparing ->
+                          state.mixer
+                      else -> null
+                  }
+
+                  active.setDemucsMixer(mixer)""")
+
+          edit(service,
+              """!ready -> KaraokeStatus.Preparing
+                      karaokeSilentTicks > 2 -> KaraokeStatus.NotOnThisOutput
+                      activeKaraoke().running -> KaraokeStatus.Singing""",
+              """karaokeSilentTicks > 2 -> KaraokeStatus.NotOnThisOutput
+                      activeKaraoke().running -> KaraokeStatus.Singing
+                      !ready -> KaraokeStatus.Preparing""")
+
+          print("PROGRESSIVE ANDROID ENGINE INSTALLED")
+          PY
+
+'@
+
+$native = @'
+      - name: Apply Progressive Native Demucs Output
         shell: bash
         run: |
           set -euo pipefail
-          cmake -S "$RUNNER_TEMP/demucs" -B "$RUNNER_TEMP/echoryn-host" -G Ninja -DCMAKE_BUILD_TYPE=Release -DSDENGINE_TOOLS=ON -DSDENGINE_JNI=OFF
-          cmake --build "$RUNNER_TEMP/echoryn-host" --target sdgpu_test --parallel 2
-          SD_GPU_ALLOW_CPU=1 "$RUNNER_TEMP/echoryn-host/sdgpu_test" | tee output/Echoryn-native-verification.txt
-          grep -F 'all ok' output/Echoryn-native-verification.txt
 
-      - name: Compile ARM64 native engine
-        run: |
-          cmake \
-            -S "$RUNNER_TEMP/demucs" \
-            -B "$RUNNER_TEMP/eva-native" \
-            -G Ninja \
-            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_HOME/ndk/27.2.12479018/build/cmake/android.toolchain.cmake" \
-            -DANDROID_ABI=arm64-v8a \
-            -DANDROID_PLATFORM=android-29 \
-            -DANDROID_STL=c++_static \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DSDENGINE_JNI=ON \
-            -DSDENGINE_TOOLS=OFF \
-            -DSDENGINE_JNI_CLASS=com/music/bitchord/playback/demucs/NativeEngine
-          cmake --build "$RUNNER_TEMP/eva-native" --target sdengine_jni --parallel 2
-          test -s "$RUNNER_TEMP/eva-native/libsdengine_jni.so"
+          python3 - "$RUNNER_TEMP/demucs" <<'PY'
+          from pathlib import Path
+          import sys
 
-      - name: Embed native engine
-        run: |
-          mkdir -p app/src/main/jniLibs/arm64-v8a app/src/main/assets/demucs
-          cp "$RUNNER_TEMP/eva-native/libsdengine_jni.so" app/src/main/jniLibs/arm64-v8a/
-          cp "$RUNNER_TEMP/demucs/LICENSE" app/src/main/assets/demucs/LICENSE.txt
-          git -C "$RUNNER_TEMP/demucs" rev-parse HEAD > app/src/main/assets/demucs/engine-commit.txt
-          test -f app/src/main/java/com/music/bitchord/playback/demucs/NativeEngine.kt
+          root = Path(sys.argv[1])
+          p = root / "src/engine.cpp"
+          s = p.read_text(encoding="utf-8")
 
-      - name: Bundle pretrained six-stem model
-        run: |
-          MODEL=app/src/main/assets/demucs/5c90dfd2.safetensors
-          curl --fail --location --retry 3 \
-            "https://huggingface.co/adefossez/HTDemucs-6s/resolve/3c5ee475be622df764938de97e4281a7b07ffa58/5c90dfd2.safetensors" \
-            -o "$MODEL"
-          echo "d2a1745f0744721f6b8ca5bf469b67c651ea5ed1b52998cab033b2158609d411  $MODEL" | sha256sum -c -
+          def edit(old, new):
+              global s
+              if s.count(old) != 1:
+                  raise RuntimeError("Native anchor mismatch: " + old[:80])
+              s = s.replace(old, new, 1)
 
-      - name: Configure app services
-        env:
-          LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
-          LASTFM_SECRET: ${{ secrets.LASTFM_SECRET }}
-          LISTEN_TOGETHER_SERVER: ${{ secrets.LISTEN_TOGETHER_SERVER }}
-          ADDON_AUTH_SERVER: ${{ secrets.ADDON_AUTH_SERVER }}
-        run: |
-          printf 'LASTFM_API_KEY=%s\n' "$LASTFM_API_KEY" > local.properties
-          printf 'LASTFM_SECRET=%s\n' "$LASTFM_SECRET" >> local.properties
-          printf 'LISTEN_TOGETHER_SERVER=%s\n' "$LISTEN_TOGETHER_SERVER" >> local.properties
-          printf 'ADDON_AUTH_SERVER=%s\n' "$ADDON_AUTH_SERVER" >> local.properties
+          edit(
+              "bool open(const std::string &path)",
+              "bool open(const std::string &path, long totalFrames)"
+          )
 
-      - name: Write debug keystore
-        env:
-          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
-        run: |
-          if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
-            mkdir -p ~/.android
-            echo "$DEBUG_KEYSTORE_BASE64" | base64 -d > ~/.android/debug.keystore
-          fi
+          edit(
+              "return std::fwrite(header, 1, sizeof(header), f_) == sizeof(header);",
+              """if (totalFrames <= 0 ||
+                      static_cast<unsigned long long>(totalFrames) > 536870911ULL)
+                      return false;
 
-      - name: Test and build APK
-        run: |
-          chmod +x gradlew
-          ./gradlew -Pbitchord.bundleWear=false :app:testDevDebugUnitTest :app:assembleDevDebug
+                  if (std::fwrite(header, 1, sizeof(header), f_) != sizeof(header))
+                      return false;
 
-      - name: Verify APK contents
-        run: |
-          APK=$(find app/build/outputs/apk/dev/debug -name '*arm64-v8a*.apk' | head -n 1)
-          test -n "$APK"
-          python3 - "$APK" <<'PY'
-          import sys, zipfile, hashlib
-          with zipfile.ZipFile(sys.argv[1]) as apk:
-              names = set(apk.namelist())
-              engine = "lib/arm64-v8a/libsdengine_jni.so"
-              model = "assets/demucs/5c90dfd2.safetensors"
-              assert engine in names, "Native engine missing"
-              assert model in names, "Model missing"
-              assert hashlib.sha256(apk.read(model)).hexdigest() == "d2a1745f0744721f6b8ca5bf469b67c651ea5ed1b52998cab033b2158609d411", "Invalid model checksum"
-              print("NATIVE ENGINE PACKAGED")
-              print("SIX STEM MODEL VERIFIED")
+                  if (std::fflush(f_) != 0)
+                      return false;
+
+                  return ::ftruncate(
+                      ::fileno(f_),
+                      static_cast<off_t>(44) +
+                      static_cast<off_t>(totalFrames) * 4
+                  ) == 0;"""
+          )
+
+          edit(
+              """return std::fwrite(buf_.data(), sizeof(int16_t), buf_.size(), f_) ==
+                         buf_.size();""",
+              """return std::fwrite(buf_.data(), sizeof(int16_t), buf_.size(), f_) ==
+                         buf_.size() && std::fflush(f_) == 0;"""
+          )
+
+          edit(
+              'writers[s].open(outDir + "/" + kSourceNames[s] + ".wav.part")',
+              'writers[s].open(outDir + "/" + kSourceNames[s] + ".wav.part", N)'
+          )
+
+          edit(
+              """{
+                      std::unique_lock<std::mutex> lk(m);
+                      cv.wait_for(lk, std::chrono::milliseconds(250));
+                  }
+                  const int d = segsDone.load();""",
+              """long readyFrames = 0;
+                  {
+                      std::unique_lock<std::mutex> lk(m);
+                      cv.wait_for(lk, std::chrono::milliseconds(250));
+
+                      if (writeOk && workerError.empty())
+                          readyFrames = std::max(0L, std::min(N, base - lead));
+                  }
+                  const int d = segsDone.load();"""
+          )
+
+          edit(
+              'if (!progress(float(d) / numSegs, "Separating stems"))',
+              """const std::string stage =
+                      "Separating stems|frames=" + std::to_string(readyFrames);
+
+                  if (!progress(float(d) / numSegs, stage.c_str()))"""
+          )
+
+          p.write_text(s, encoding="utf-8")
+          print("PROGRESSIVE NATIVE OUTPUT INSTALLED")
           PY
-          AAPT=$(find "$ANDROID_HOME/build-tools" -name aapt -type f | sort -V | tail -n 1)
-          test -n "$AAPT"
-          "$AAPT" dump badging "$APK" > output/Echoryn-apk-info.txt
-          grep -F "package: name='com.sahith.echoryn.dev'" output/Echoryn-apk-info.txt
-          grep -E '^application-label:|^launchable-activity:' output/Echoryn-apk-info.txt || true
-          grep -Fx "application-label:'Echoryn'" output/Echoryn-apk-info.txt
-          cp "$APK" output/Echoryn-arm64.apk
-          echo "EVA INTEGRATION BUILD PASSED"
-          ls -lh output/
 
-      - name: Collect modified source files and native patch
-        shell: bash
-        run: |
-          mkdir -p "$RUNNER_TEMP/echoryn-source"
-          git diff --name-only -z | while IFS= read -r -d '' f; do
-            if [ -f "$f" ]; then cp --parents "$f" "$RUNNER_TEMP/echoryn-source"; fi
-          done
-          cp --parents ECHORYN-NOTICE.md branding/echoryn-logo.svg app/src/main/res/drawable/echoryn_icon_foreground.xml app/src/main/res/drawable/echoryn_icon_monochrome.xml app/src/main/res/drawable/echoryn_icon_background.xml "$RUNNER_TEMP/echoryn-source"
-          git rev-parse HEAD > "$RUNNER_TEMP/echoryn-source/BASE-COMMIT.txt"
-          cp output/Echoryn-native-verification.txt "$RUNNER_TEMP/echoryn-source/"
-          tar -czf output/Echoryn-modified-source.tar.gz -C "$RUNNER_TEMP/echoryn-source" .
+          git -C "$RUNNER_TEMP/demucs" diff --check
+          git -C "$RUNNER_TEMP/demucs" diff > output/Echoryn-Progressive.patch
 
-      - name: Upload Echoryn APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: Echoryn-Native-Stable
-          path: output/
-          if-no-files-found: error
-          retention-days: 3
+'@
 
-      - name: Print test failure details without artifacts
-        if: failure()
-        shell: bash
-        run: |
-          if [ -f output/Echoryn-apk-info.txt ]; then
-            grep -E '^package:|^application-label:|^launchable-activity:' output/Echoryn-apk-info.txt || true
-          fi
-          echo "Inspect the first failing step. No Actions artifacts are uploaded."
+$a = "      - name: Apply Echoryn identity"
+$b = "      - name: Verify original native engine"
 
+if (-not $s.Contains($a) -or -not $s.Contains($b)) {
+    throw "Workflow anchors missing"
+}
 
+$s = $s.Replace($a, $android + "`n" + $a)
+$s = $s.Replace($b, $native + "`n" + $b)
 
+$s = $s.Replace(
+    'test -z "$(git -C "$RUNNER_TEMP/demucs" status --porcelain)"',
+    'git -C "$RUNNER_TEMP/demucs" diff --check'
+)
+
+Set-Clipboard -Value $s
+
+Write-Host "PROGRESSIVE DEMUCS CODE COPIED" -ForegroundColor Green
