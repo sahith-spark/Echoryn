@@ -1,5 +1,5 @@
 name: Echoryn ARM V3 Verified Speed Test
-on:
+"on":
   workflow_dispatch:
 permissions:
   contents: write
@@ -294,7 +294,7 @@ jobs:
           print('V3 APK IDENTITY, MODEL CHECKSUM AND XNNPACK CODE VERIFIED')
           PYVERIFY
           sha256sum "$APK" > "$APK.sha256"
-      - name: Publish verified V3 APK to private release
+      - name: Publish verified V3 APK to release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -314,7 +314,21 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
 
-name: Echoryn ARM V3 Verified Speed Test on: workflow_dispatch: permissions: co…
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 
