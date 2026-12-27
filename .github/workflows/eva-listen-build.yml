@@ -1,0 +1,78 @@
+
+name: EVA Listen Build V1
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: eva-listen-build
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout EVA Listen
+        uses: actions/checkout@v4
+        with:
+          ref: eva-listen-rebrand
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Configure Android SDK
+        run: |
+          set -euo pipefail
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          rm -f keystore.properties
+          rm -f bitchord-release.jks
+          chmod +x gradlew
+
+      - name: Verify EVA Listen Identity
+        run: |
+          git log -1 --oneline
+          grep -F 'applicationId = "com.sahith.eva.listen"' app/build.gradle.kts
+          test -s app/src/main/java/com/music/bitchord/eva/EvaListenPolicy.kt
+
+      - name: Build EVA Listen Phone APK
+        run: |
+          ./gradlew :app:assembleProdDebug \
+            -Pbitchord.bundleWear=false \
+            --stacktrace
+
+      - name: Verify and Rename APK
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          APK=$(find app/build/outputs/apk/prod/debug \
+            -maxdepth 1 -name '*.apk' -print -quit)
+
+          test -n "$APK"
+          test -s "$APK"
+
+          cp "$APK" dist/EVA-Listen.apk
+
+          SDK_TOOLS=$(find "$ANDROID_HOME/build-tools" \
+            -name apksigner | sort -V | tail -1)
+
+          "$SDK_TOOLS" verify dist/EVA-Listen.apk
+
+          sha256sum dist/EVA-Listen.apk
+
+      - name: Upload EVA Listen APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: EVA-Listen-APK
+          path: dist/EVA-Listen.apk
+          if-no-files-found: error
