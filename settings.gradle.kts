@@ -19,7 +19,7 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "BitChord"
+rootProject.name = "EVA Listen"
 include(":shared")
 include(":sharedUi")
 
