@@ -1,47 +1,49 @@
 
-name: EVA Listen Rebranding
+name: EVA Listen Android Test APK
 
 on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  rebrand:
+  build:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout source
+      - name: Checkout EVA Listen
         uses: actions/checkout@v4
 
-      - name: Setup Python
-        uses: actions/setup-python@v5
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
         with:
-          python-version: '3.12'
+          distribution: temurin
+          java-version: '17'
 
-      - name: Validate rebranding
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Configure Android
         run: |
-          python -m py_compile eva_listen_rebrand.py
-          python eva_listen_rebrand.py
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          rm -f keystore.properties
+          rm -f bitchord-release.jks
+          chmod +x gradlew
 
-      - name: Apply EVA Listen identity
+      - name: Verify EVA-L policy
         run: |
-          python eva_listen_rebrand.py --apply
-          git diff --check
+          test -s app/src/main/java/com/music/bitchord/eva/EvaListenPolicy.kt
 
-      - name: Save audit report
+      - name: Build EVA Listen Phone APK
+        run: |
+          ./gradlew :app:assembleProdDebug \
+            -Pbitchord.bundleWear=false \
+            --stacktrace
+
+      - name: Upload EVA Listen APK
         uses: actions/upload-artifact@v4
         with:
-          name: EVA-Listen-Audit
-          path: eva-brand-audit.txt
-
-      - name: Save rebranded source
-        run: |
-          git config user.name "EVA Listen"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git switch -c eva-listen-rebrand
-          git add -u
-          git add EVA_LISTEN.md
-          git commit -m "Introduce EVA Listen application identity"
-          git push origin eva-listen-rebrand
+          name: EVA-Listen-Test-APK
+          path: app/build/outputs/apk/prod/debug/*.apk
+          if-no-files-found: error
