@@ -1,0 +1,47 @@
+
+name: EVA Listen Rebranding
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  rebrand:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Validate rebranding
+        run: |
+          python -m py_compile eva_listen_rebrand.py
+          python eva_listen_rebrand.py
+
+      - name: Apply EVA Listen identity
+        run: |
+          python eva_listen_rebrand.py --apply
+          git diff --check
+
+      - name: Save audit report
+        uses: actions/upload-artifact@v4
+        with:
+          name: EVA-Listen-Audit
+          path: eva-brand-audit.txt
+
+      - name: Save rebranded source
+        run: |
+          git config user.name "EVA Listen"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c eva-listen-rebrand
+          git add -u
+          git add EVA_LISTEN.md
+          git commit -m "Introduce EVA Listen application identity"
+          git push origin eva-listen-rebrand
