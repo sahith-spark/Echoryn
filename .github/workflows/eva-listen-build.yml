@@ -1,4 +1,4 @@
-name: EVA Listen V5
+name: EVA Listen V6
 
 on:
   workflow_dispatch:
@@ -7,12 +7,13 @@ permissions:
   contents: read
 
 concurrency:
-  group: eva-listen-v5
+  group: eva-listen-v6
   cancel-in-progress: true
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
         with:
@@ -28,7 +29,7 @@ jobs:
           echo "sdk.dir=$ANDROID_HOME" > local.properties
           rm -f keystore.properties bitchord-release.jks
           chmod +x gradlew
-      - name: Integrate EVA V5
+      - name: Retain verified V5 player interface
         run: |
           python3 - <<'PY'
           from pathlib import Path
@@ -190,7 +191,181 @@ jobs:
           assert (app / 'eva/EvaListenPolicy.kt').is_file()
           print('PASS: V4 cleanup and V5 vocal UI patches applied')
           PY
-      - name: Build EVA Listen V5
+      - name: Prepare pinned StemDeck V2.9 engine and encoder
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager "ndk;27.2.12479018" "cmake;3.22.1"
+          SD="$RUNNER_TEMP/eva-stemdeck"
+          git init "$SD"
+          git -C "$SD" remote add origin https://github.com/sahith-spark/stemdeck-android.git
+          git -C "$SD" fetch --depth=1 origin 88b8a9271a27bb2baac2ba0bf5c48e5d596ad24e
+          git -C "$SD" checkout --detach FETCH_HEAD
+          test "$(git -C "$SD" rev-parse HEAD)" = 88b8a9271a27bb2baac2ba0bf5c48e5d596ad24e
+          git -C "$SD" submodule update --init --recursive
+          (cd "$SD" && python3 scripts/prepare_player_v29.py)
+          echo "EVA_STEMDECK=$SD" >> "$GITHUB_ENV"
+          MODEL=app/src/main/assets/eva-stems/ggml-model-htdemucs-6s-f16.bin
+          mkdir -p "$(dirname "$MODEL")"
+          curl -fL --retry 3 'https://huggingface.co/datasets/Retrobear/demucs.cpp/resolve/8f58ac0491bbea657275bcd3e38af1ab3a27bfc9/ggml-model-htdemucs-6s-f16.bin' -o "$MODEL"
+          echo "09704f4ceae204e56e77d5eefd6ac71d7275be81fd507e6913371d59abcee856  $MODEL" | sha256sum -c -
+      - name: Replace vocal DSP and integrate Stem Mixer
+        run: |
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          import os, shutil, base64, gzip
+          app = Path('app/src/main/java/com/music/bitchord')
+          ui = Path('sharedUi/src/jvmSharedMain/kotlin/com/music/bitchord/ui/player')
+          cpp = Path('app/src/main/cpp')
+          sd = Path(os.environ['EVA_STEMDECK'])
+
+          def edit(p, old, new):
+              s = p.read_text()
+              assert s.count(old) == 1, f'Source mismatch: {p}: {old[:100]}'
+              p.write_text(s.replace(old, new))
+
+          def append(p, s):
+              with p.open('a') as out: out.write('\n'+s+'\n')
+
+          def unpack(p, blob):
+              p.parent.mkdir(parents=True, exist_ok=True)
+              p.write_bytes(gzip.decompress(base64.b64decode(blob)))
+
+          # The DSP replacement keeps the existing interface and latency contract.
+          p = Path('shared/src/jvmSharedMain/kotlin/com/music/bitchord/playback/karaoke/FastVocalCut.kt')
+          assert 'class FastVocalCut' in p.read_text()
+          unpack(p, 'H4sIAAAAAAAC/5VXbW/bNhD+7l9xnwq9W3abtmmaAlm2YMbaJEiKFUOQD7RMJZr1VpLO4Ab577sjKVmKlU4TAkfkPXck7547nmqWrNkdh6QqomIjsyRaZiq5r8QqqnO2XaI4WjPBqjWfTLKiroSCdaXyrIwKpu6jy8XQbFLJoWm2lJPJ1PPgWnHBK0h4qQQHwVebRGVVGUBZKZC8YKXKEsg5W01pLxuJkzXugkARXGcrDpenXyCTWuEfHJd8FYE3nSQ5kxLOmFR/VgnLTzfKqUX2wBSHB5aDZEWd8yscfoBFqVx4nAA+D0zgag88h2OYpXpqpyWA1XWe8dWwMM3yXMviZ6IcTaYKBWd5xdSJEGzrnJ19dfdgIru7H4MrstUVH4dbFCNwEv02yiABR1msHrjIWT3mzBjbbR/3+8XlPm4ltp/Hwa5GwAom133YL4vz632cJeYI5JKVqwEcPMIawk8abgiWw/0PBK4jVWmw44LXoSNMAf3U4h0H0SG8PUhdlBziP8wpLhK+KJ04DZCHqN6ijcbszUEcp6h1/4OU5jTaV9NKT/o33ZQYB8lpL4+tsR2fjzrE19mxw1QCHAZZCYzOfJE6RPXAMDkwRA0MDwNLs8CyKGhIEhgOBDrE+vcq0AEKrPtdF1hEu8GtP992LaqES+kYB8oPnQAEkApW0FwnwekR/PsmE9wxYviEJ4RXrywaPh7baMhIZj8oHnO3f96MzhvDBmtTbrW65pswE/szjO28JyH/3GCEQ+Slb1x8C+2SN/VtD639+DO4P+sr7Owgihx60yiFxs3NeFgLzRm9q1F6WQqO7zdEOQbKNWR8lzmClysukFhPreZTJ4ZNChkKWuhjL10UE3dcNdQb5jE9DUf9Y3CMTminKMMiTKFJd994B+3BPkIUxzHl1I7wBtNXtcKPOv36kd9nCJW9ZyB6dG7cZORvnTT46ptwZ7euFx2k3rfF+a8X33C4p2syqa8cjlXW2Wh04/TIZmMz7qGfeqM/zO1/lqpICVZKPGnh9DM8Zbnk7n9rPa8EA3raj+uuH2093TuPrue4eePQ9a3XvPjmpGZGvwzqSson41CEtm++dYyde1lfdyO0/tQpfOnPeDiPU3cQSix2HK0QRm/fpe40ej17VptnA7qmDuIGiI+e8pzXaThPPeX+JFzjHTidwkWZb0FulhiiRGEPeI9tWama6w+bKnG3jeCSLgnxwNFeUgnBc8zcFdDFRx5qYIMnLzmyc4lbQgfY0zjrcNYc/UR95tiqObF767divyP+UqGUDoA6huGDy6y4xMpOaUv3MTnMAyd6j/nQutCPZjhs9qNLw+HhgDm6gcgAlRNrNrRzpORQIbDzn9r56N08BY5khuj9CxxgRYXhID/M0rbyeNbCC1WCznFsNY+gYfNubhQNZrt6NJ1TmTa26XLRxGqWahZoBWG74P8uCEpshvJ6vz7aXoDKkH/c1sZdFZvOuiF/Mj4mp/Ubg+aGRd7UW7z2K8c0FbH+o+vpyNypPcBVF9DasVvaIW2b0rW1h2l7GgMJ9Ol2OLtZPR228he2blqpvqFnm7d9VhfTuVzxW65mJX4qQbX8m2Ni73I/qUqpNB9RB2P8Jj58OyBEq/SxE8/fDAg/n3z97fz0L+p6Ox1rc6PvcJS2BjSd+7M9IEFMnPc/F5ClTnQQRgcefkk6c+9y4WVqShK30z83DcXT5F/gOuxRxg4AAA==')
+          unpack(app / 'eva/EvaStemMixerActivity.kt', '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')
+
+          # Keep mic selection for subsequent tracks and app relaunches.
+          p = app / 'data/settings/AppSettings.kt'
+          edit(p, '        karaokeFeature.value = true\n', '        karaokeFeature.value = true\n        karaokeEnabled.value = prefs.getBoolean("eva_mic_reduction", false)\n')
+          edit(p, '    fun setKaraokeFeature(value: Boolean) {', '''    fun setEvaKaraokeEnabled(value: Boolean) {
+                  karaokeEnabled.value = value
+                  prefs.edit().putBoolean("eva_mic_reduction", value).apply()
+              }
+
+              fun setKaraokeFeature(value: Boolean) {''')
+          p = app / 'ui/player/AndroidPlayerHost.kt'
+          edit(p, '''            AppSettings.karaokeEnabled.value = on && AppSettings.karaokeFeature.value &&
+                          !com.music.bitchord.playback.karaoke.KaraokeDevice.unsupported.value''', '''            AppSettings.setEvaKaraokeEnabled(on && AppSettings.karaokeFeature.value &&
+                          !com.music.bitchord.playback.karaoke.KaraokeDevice.unsupported.value)''')
+          p = app / 'playback/PlaybackService.kt'
+          edit(p, '''        // Another song: Karaoke goes off, and [syncKaraoke] below takes the cut out.
+                  if (AppSettings.karaokeEnabled.value && karaokeSongId != null && mediaItem?.mediaId != karaokeSongId) {
+                      AppSettings.karaokeEnabled.value = false
+                  }
+          ''', '        // EVA: preserve the selected vocal reduction across tracks.\n')
+          edit(p, '''            AppSettings.bitPerfectMode.drop(1).collect { requestOutputReconfiguration(rebuild = true) }
+                  }''', '''            AppSettings.bitPerfectMode.drop(1).collect { requestOutputReconfiguration(rebuild = true) }
+                  }
+                  scope.launch {
+                      AppSettings.karaokeEnabled.drop(1).collect {
+                          BitPerfectOutput.refreshReady(this@PlaybackService)
+                          if (AppSettings.bitPerfectMode.value != BitPerfectMode.OFF) {
+                              requestOutputReconfiguration(rebuild = true)
+                          }
+                      }
+                  }''')
+          # Exclusive sinks bypass processing, so never open one while the user requests reduction.
+          p = app / 'playback/audio/bitperfect/BitPerfectOutput.kt'
+          edit(p, '''        _ready.value = AppSettings.bitPerfectMode.value != BitPerfectMode.OFF &&
+                      (attached || _status.value.active)''','''        _ready.value = !AppSettings.karaokeEnabled.value &&
+                      AppSettings.bitPerfectMode.value != BitPerfectMode.OFF &&
+                      (attached || _status.value.active)''')
+          edit(p, '''        if (owner != null && owner !== requester) return false
+                  val mode = AppSettings.bitPerfectMode.value''','''        if (AppSettings.karaokeEnabled.value) return false
+                  if (owner != null && owner !== requester) return false
+                  val mode = AppSettings.bitPerfectMode.value''')
+          edit(p, '''        if (owner != null && owner !== requester) throw BitPerfectTransportException("busy")''','''        if (AppSettings.karaokeEnabled.value) throw BitPerfectTransportException("karaoke_active")
+                  if (owner != null && owner !== requester) throw BitPerfectTransportException("busy")''')
+
+          # Do not pretend a centre mask can isolate the lead singer, backing voices or reverb.
+          p = ui / 'KaraokeControl.kt'
+          edit(p, 'Main singer (estimate)', 'Centre vocal signal')
+          s = p.read_text()
+          a = s.index('        for (label in listOf("Singer echo / reverb", "Chorus", "Hidden vocal layers"))')
+          b = s.index('        if (note != null) Text(note,', a)
+          s = s[:a] + s[b:]
+          p.write_text(s.replace('0% = maximum DSP reduction; independent layers pending.',
+              '0% = strongest centre reduction. Use Stem Mixer for separated instruments.'))
+
+          # Add only the player-menu entry, using the existing native iOS-style row.
+          p = app / 'ui/components/SongActionsMenu.kt'
+          edit(p, '    var showingSongInfo by remember(song.videoId) { mutableStateOf(false) }', '''    val stemContext = LocalContext.current
+              var showingSongInfo by remember(song.videoId) { mutableStateOf(false) }''')
+          edit(p, '''            if (showSleepTimer) {
+                          ActionRow(
+                              icon = SfIcons.SleepTimer,''', '''            if (showSleepTimer) {
+                          ActionRow(
+                              icon = SfIcons.GraphicEq,
+                              label = "Stem Mixer",
+                              accent = palette.accent,
+                              onClick = {
+                                  val intent = android.content.Intent(stemContext, com.music.bitchord.eva.EvaStemMixerActivity::class.java)
+                                      .putExtra("song_title", song.title)
+                                      .putExtra("video_id", song.videoId)
+                                      .putExtra("local_uri", song.localUri)
+                                  stemContext.startActivity(intent)
+                              },
+                          )
+                          ActionRow(
+                              icon = SfIcons.SleepTimer,''')
+          p = Path('app/src/main/AndroidManifest.xml')
+          edit(p, '''        <activity
+                      android:name=".MainActivity"''', '''        <activity
+                      android:name="com.music.bitchord.eva.EvaStemMixerActivity"
+                      android:exported="false"
+                      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+                      android:theme="@style/Theme.BitChord" />
+                  <activity
+                      android:name=".MainActivity"''')
+
+          # Build the exact V2.9 core in its own native target; do not import its ONNX runtime or WebView.
+          module = cpp / 'eva-stemdeck'
+          module.mkdir(exist_ok=False)
+          shutil.copytree(sd / 'engine', module / 'engine', ignore=shutil.ignore_patterns('.git', 'test', 'bench'))
+          source = sd / 'app/src/main/cpp'
+          for file in ('jni.cpp', 'dr_flac.h', 'mp3_jni.cpp', 'mp3_codec.cpp', 'mp3_codec.hpp'):
+              shutil.copy2(source / file, module / file)
+          jni = module / 'jni.cpp'
+          jni.write_bytes(jni.read_bytes().rstrip(b'\r\n') + b'\n')
+          shutil.copytree(source / 'lame', module / 'lame')
+          kt = Path('app/src/main/java/org/stemdeckport/android/engine')
+          kt.mkdir(parents=True, exist_ok=True)
+          for file in ('NativeEngine.kt','AudioDecoder.kt','Mp3Codec.kt'):
+              shutil.copy2(sd / 'app/src/main/java/org/stemdeckport/android/engine' / file, kt / file)
+          append(cpp / 'CMakeLists.txt', '''# EVA: isolated V2.9 Demucs engine; phone ARM64 only.
+          if(ANDROID AND ANDROID_ABI STREQUAL "arm64-v8a")
+              add_subdirectory(eva-stemdeck/engine eva_stem_engine EXCLUDE_FROM_ALL)
+              add_subdirectory(eva-stemdeck/lame eva_stem_lame)
+              add_library(sdengine SHARED
+                  eva-stemdeck/jni.cpp eva-stemdeck/mp3_jni.cpp eva-stemdeck/mp3_codec.cpp)
+              target_link_libraries(sdengine PRIVATE sdengine_core mp3lame ${log-lib})
+              target_compile_options(sdengine PRIVATE -O3 -fexceptions -frtti)
+              target_link_options(sdengine PRIVATE "-Wl,-z,max-page-size=16384")
+          endif()''')
+          append(Path('app/proguard-rules.pro'), '-keep class org.stemdeckport.android.engine.** { *; }')
+          # The standalone FFmpeg encoder must be extracted to an executable file at install.
+          p = Path('app/build.gradle.kts')
+          edit(p, '    packaging {\n        resources {', '    packaging {\n        jniLibs { useLegacyPackaging = true }\n        resources {')
+          ff = Path('app/src/main/jniLibs/arm64-v8a/libstemffmpeg.so')
+          ff.parent.mkdir(parents=True, exist_ok=True)
+          shutil.copy2(sd / 'app/src/main/jniLibs/arm64-v8a/libstemffmpeg.so', ff)
+          notices = Path('app/src/main/assets/eva-stems/notices')
+          notices.mkdir(parents=True, exist_ok=True)
+          shutil.copy2(sd / 'README.md', notices / 'StemDeck-README.md')
+          shutil.copy2(sd / 'engine/demucs/LICENSE', notices / 'demucs.cpp-LICENSE.txt')
+          shutil.copytree(sd / 'app/src/main/assets/licenses', notices / 'encoder-licenses', dirs_exist_ok=True)
+          # Keep build-source information available; public distribution requires licence review.
+          (notices / 'source-revisions.txt').write_text('StemDeck Android: 88b8a9271a27bb2baac2ba0bf5c48e5d596ad24e\nhttps://github.com/sahith-spark/stemdeck-android\nDemucs model: 8f58ac0491bbea657275bcd3e38af1ab3a27bfc9\n')
+          assert (module / 'engine/third_party/eigen/Eigen/Dense').is_file()
+          assert 'Java_org_stemdeckport_android_engine_AudioDecoder_nativeDecodeFlac' in jni.read_text()
+          assert (kt / 'NativeEngine.kt').is_file()
+          assert ff.stat().st_size > 0
+          print('PASS: V6 source integration; actual Android compilation and hardware validation required')
+          PYCODE
+      - name: Build EVA Listen V6
         run: |
           ./gradlew :app:assembleProdBenchmark \
             -Pbitchord.bundleWear=false --stacktrace
@@ -201,14 +376,36 @@ jobs:
           APK=$(find app/build/outputs/apk/prod/benchmark -type f -name '*universal*.apk' -print -quit)
           test -n "$APK"
           test -s "$APK"
-          cp "$APK" dist/EVA-Listen-V5.apk
+          cp "$APK" dist/EVA-Listen-V6.apk
           SIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
           test -n "$SIGNER"
-          "$SIGNER" verify --verbose dist/EVA-Listen-V5.apk
-          sha256sum dist/EVA-Listen-V5.apk
-      - name: Upload EVA Listen V5
+          "$SIGNER" verify --verbose dist/EVA-Listen-V6.apk
+          sha256sum dist/EVA-Listen-V6.apk
+          unzip -tq dist/EVA-Listen-V6.apk
+          unzip -Z1 dist/EVA-Listen-V6.apk | grep -Fx 'lib/arm64-v8a/libsdengine.so'
+          unzip -Z1 dist/EVA-Listen-V6.apk | grep -Fx 'lib/arm64-v8a/libmp3lame.so'
+          unzip -Z1 dist/EVA-Listen-V6.apk | grep -Fx 'lib/arm64-v8a/libstemffmpeg.so'
+          unzip -p dist/EVA-Listen-V6.apk assets/eva-stems/ggml-model-htdemucs-6s-f16.bin | sha256sum | grep -F '09704f4ceae204e56e77d5eefd6ac71d7275be81fd507e6913371d59abcee856'
+      - name: Collect encoder corresponding source and notices
+        run: |
+          set -euo pipefail
+          mkdir -p source-notices
+          cp "$EVA_STEMDECK/FFmpeg-source.tar.xz" "$EVA_STEMDECK/FFmpeg-build.txt" source-notices/
+          find app -type f -name 'lame-3.100.tar.gz' -exec cp {} source-notices/ \;
+          test -s source-notices/lame-3.100.tar.gz
+          cp -r app/src/main/assets/eva-stems/notices source-notices/
+          git diff --binary > source-notices/EVA-source.patch
+          cp app/src/main/java/com/music/bitchord/eva/EvaStemMixerActivity.kt source-notices/
+          cp shared/src/jvmSharedMain/kotlin/com/music/bitchord/playback/karaoke/FastVocalCut.kt source-notices/
+      - name: Upload EVA Listen V6
         uses: actions/upload-artifact@v4
         with:
-          name: EVA-Listen-V5
-          path: dist/EVA-Listen-V5.apk
+          name: EVA-Listen-V6
+          path: dist/EVA-Listen-V6.apk
+          if-no-files-found: error
+      - name: Upload encoder source and notices
+        uses: actions/upload-artifact@v4
+        with:
+          name: EVA-Listen-V6-Source-Notices
+          path: source-notices/
           if-no-files-found: error
