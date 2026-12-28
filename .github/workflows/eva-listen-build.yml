@@ -1,177 +1,35 @@
+name: EVA Listen V5
 
-      - name: EVA V5 Vocal Control
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: eva-listen-v5
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: eva-listen-rebrand
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Configure Android
+        run: |
+          set -euo pipefail
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          rm -f keystore.properties bitchord-release.jks
+          chmod +x gradlew
+      - name: Integrate EVA V5
         run: |
           python3 - <<'PY'
           from pathlib import Path
-
-          p = Path(
-              "sharedUi/src/jvmSharedMain/kotlin/"
-              "com/music/bitchord/ui/player/KaraokeControl.kt"
-          )
-
-          s = p.read_text()
-
-          def edit(old, new):
-              global s
-              assert s.count(old) == 1, old
-              s = s.replace(old, new)
-
-          edit(
-              "import androidx.compose.material.icons.rounded.Mic\n",
-              "import androidx.compose.material.icons.rounded.Mic\n"
-              "import androidx.compose.material.icons.rounded.MicOff\n"
-              "import androidx.compose.foundation.layout.height\n"
-          )
-
-          edit(
-              "var explaining by remember { mutableStateOf(false) }",
-              """var explaining by remember { mutableStateOf(false) }
-              var panelOpen by remember { mutableStateOf(false) }"""
-          )
-
-          edit(
-              "if (on) {\n",
-              "panelOpen = true\n                    if (on) {\n"
-          )
-
-          edit(
-              "Icon(Icons.Rounded.Mic, contentDescription = null",
-              "Icon(if (on) Icons.Rounded.MicOff else Icons.Rounded.Mic, contentDescription = null"
-          )
-
-          edit(
-              "shown.targetState = enabled && note != null",
-              "shown.targetState = enabled && (panelOpen || note != null)"
-          )
-
-          edit(
-              "StemColumn(stems = false, note = note, onTouch = onTouch)",
-              """StemColumn(
-                                  stems = !unsupported,
-                                  note = note,
-                                  onTouch = onTouch,
-                                  onClose = { panelOpen = false },
-                              )"""
-          )
-
-          start = s.index(
-              "@Composable\nprivate fun StemColumn("
-          )
-
-          end = s.index(
-              "@Composable\nprivate fun StemRow(",
-              start
-          )
-
-          s = s[:start] + """
-          @Composable
-          private fun StemColumn(
-              stems: Boolean,
-              note: String?,
-              onTouch: () -> Unit,
-              onClose: () -> Unit,
-          ) {
-              val settings = PlayerSettings
-              val active by settings.karaokeEnabled.collectAsStateWithLifecycle()
-              val mix by settings.karaokeMix.collectAsStateWithLifecycle()
-              val level = if (active) mix.vocals else 1f
-
-              Column(
-                  modifier = Modifier
-                      .width(220.dp)
-                      .clip(androidx.compose.foundation.shape.RoundedCornerShape(18.dp))
-                      .background(Color.Black.copy(alpha = 0.72f))
-                      .padding(12.dp),
-                  verticalArrangement = Arrangement.spacedBy(8.dp),
-              ) {
-                  Text(
-                      "EVA Vocal Control",
-                      color = Color.White,
-                      fontSize = 15.sp
-                  )
-
-                  Text(
-                      if (active) "Mic OFF" else "Mic ON",
-                      color = Color.White,
-                      fontSize = 12.sp
-                  )
-
-                  Text(
-                      "Main singer (estimate)  ${(level * 100).roundToInt()}%",
-                      color = Color.White,
-                      fontSize = 12.sp
-                  )
-
-                  if (stems) {
-                      ThinSlider(
-                          value = level,
-                          onValueChange = { value ->
-                              onTouch()
-                              val gain = value.coerceIn(0f, 1f)
-
-                              settings.setKaraokeLevel(
-                                  KaraokeStem.Vocals,
-                                  gain
-                              )
-
-                              settings.setKaraokeEnabled(gain < 1f)
-                          },
-                          modifier = Modifier.width(196.dp),
-                          idleHeight = 6.dp,
-                          activeHeight = 10.dp
-                      )
-                  }
-
-                  for (label in listOf(
-                      "Singer echo / reverb",
-                      "Chorus",
-                      "Hidden vocal layers"
-                  )) {
-                      Text(
-                          "$label - Locked",
-                          color = Color.White.copy(alpha = 0.55f),
-                          fontSize = 12.sp
-                      )
-
-                      Box(
-                          Modifier
-                              .width(196.dp)
-                              .height(5.dp)
-                              .clip(CircleShape)
-                              .background(
-                                  Color.White.copy(alpha = 0.16f)
-                              )
-                      )
-                  }
-
-                  if (note != null) {
-                      Text(
-                          note,
-                          color = Color.White,
-                          fontSize = 11.sp
-                      )
-                  }
-
-                  Text(
-                      "0% = maximum DSP reduction",
-                      color = Color.White.copy(alpha = 0.65f),
-                      fontSize = 10.sp
-                  )
-
-                  Text(
-                      "Close",
-                      color = Color.White,
-                      fontSize = 12.sp,
-                      modifier = Modifier
-                          .clickable { onClose() }
-                          .padding(4.dp)
-                  )
-              }
-          }
-
-          """ + s[end:]
-
-          p.write_text(s)
-
-          print("PASS: EVA V5 Vocal Control UI prepared")
-          PY
+          from textwrap import dedent
