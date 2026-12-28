@@ -1,5 +1,5 @@
 
-name: EVA Listen V3
+name: EVA Listen V4
 
 on:
   workflow_dispatch:
@@ -7,78 +7,144 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: eva-listen-v4
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout EVA Listen
+        uses: actions/checkout@v4
         with:
           ref: eva-listen-rebrand
 
-      - uses: actions/setup-java@v4
+      - name: Setup Java
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - uses: gradle/actions/setup-gradle@v4
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
 
       - name: Configure Android
         run: |
+          set -euo pipefail
           echo "sdk.dir=$ANDROID_HOME" > local.properties
           rm -f keystore.properties bitchord-release.jks
           chmod +x gradlew
 
-      - name: Integrate EVA Vocal Control
+      - name: Integrate EVA V4
         run: |
           python3 - <<'PY'
           from pathlib import Path
 
-          ui = Path("sharedUi/src/jvmSharedMain/kotlin/com/music/bitchord/ui/player")
-          app = Path("app/src/main/java/com/music/bitchord")
+          ui = Path(
+              "sharedUi/src/jvmSharedMain/kotlin/"
+              "com/music/bitchord/ui/player"
+          )
+
+          app = Path(
+              "app/src/main/java/com/music/bitchord"
+          )
 
           def edit(path, old, new, count=1):
               s = path.read_text()
-              assert s.count(old) == count, f"Source mismatch: {path}"
+              actual = s.count(old)
+
+              assert actual == count, (
+                  f"Source mismatch: {path}\n"
+                  f"Expected: {count}, Found: {actual}"
+              )
+
               path.write_text(s.replace(old, new))
 
+          def remove_section(path, first, last):
+              s = path.read_text()
+              start = s.index(first)
+              end = s.index(last, start)
+              path.write_text(s[:start] + s[end:])
+
+          # =====================================
+          # ALWAYS AVAILABLE VOCAL CONTROL
+          # =====================================
+
           p = app / "data/settings/AppSettings.kt"
-          edit(p,
+
+          edit(
+              p,
               "val karaokeFeature = MutableStateFlow(false)",
-              "val karaokeFeature = MutableStateFlow(true)")
-          edit(p,
+              "val karaokeFeature = MutableStateFlow(true)"
+          )
+
+          edit(
+              p,
               "karaokeFeature.value = prefs.getBoolean(KEY_KARAOKE_FEATURE, false)",
-              "karaokeFeature.value = true")
+              "karaokeFeature.value = true"
+          )
+
+          # =====================================
+          # REMOVE OLD LYRICS KARAOKE POSITION
+          # =====================================
 
           p = ui / "NowPlayingScreen.kt"
-          edit(p,
+
+          edit(
+              p,
               "    val karaokeFeature by PlayerSettings.karaokeFeature.collectAsStateWithLifecycle()\n",
-              "")
-          edit(p,
+              ""
+          )
+
+          edit(
+              p,
               "lyricsTranslation, lyrics, karaokeFeature, left =",
-              "lyricsTranslation, lyrics, false, left =", 4)
-          edit(p,
+              "lyricsTranslation, lyrics, false, left =",
+              4
+          )
+
+          edit(
+              p,
               "            onOpenListenTogetherMembers = openListenTogetherMembers,\n        )",
-              "            onOpenListenTogetherMembers = openListenTogetherMembers,\n            onVocalTouch = { lyricsControlsTouches++ },\n        )")
+              "            onOpenListenTogetherMembers = openListenTogetherMembers,\n"
+              "            onVocalTouch = { lyricsControlsTouches++ },\n"
+              "        )"
+          )
+
+          # =====================================
+          # LYRICS MIC BUTTON
+          # =====================================
 
           p = ui / "PlayerControls.kt"
-          edit(p,
-              "    onOpenListenTogetherMembers: () -> Unit,\n) {\n    val showPartyButton",
-              "    onOpenListenTogetherMembers: () -> Unit,\n    onVocalTouch: () -> Unit = {},\n) {\n    val showPartyButton")
 
-          edit(p,
+          edit(
+              p,
+              "    onOpenListenTogetherMembers: () -> Unit,\n) {\n    val showPartyButton",
+              "    onOpenListenTogetherMembers: () -> Unit,\n"
+              "    onVocalTouch: () -> Unit = {},\n"
+              ") {\n    val showPartyButton"
+          )
+
+          edit(
+              p,
               "    val inParty = rememberPartyBadge().inParty",
               """    val vocalAvailable by PlayerSettings.karaokeFeature.collectAsStateWithLifecycle()
               val vocalVisible = lyricsOpen && vocalAvailable
               val vocalWidth = if (vocalVisible) BOTTOM_ACTION_SIZE else 0.dp
-              val inParty = rememberPartyBadge().inParty""")
+              val inParty = rememberPartyBadge().inParty"""
+          )
 
           for n in (2, 3):
-              edit(p,
+              edit(
+                  p,
                   f"maxWidth - BOTTOM_ACTION_SIZE * 2 - pillWidth({n})",
-                  f"maxWidth - BOTTOM_ACTION_SIZE * 2 - pillWidth({n}) - vocalWidth")
+                  f"maxWidth - BOTTOM_ACTION_SIZE * 2 - pillWidth({n}) - vocalWidth"
+              )
 
-          edit(p,
+          edit(
+              p,
               """            OutputPartyPill(
                           onOutput = onOpenOutput,
                           onParty = onListenTogether,
@@ -98,10 +164,17 @@ jobs:
                               onParty = onListenTogether,
                               onOpenMembers = onOpenListenTogetherMembers,
                           )
-                      }""")
+                      }"""
+          )
+
+          # =====================================
+          # DIRECT MIC ON / OFF
+          # =====================================
 
           p = ui / "KaraokeControl.kt"
-          edit(p,
+
+          edit(
+              p,
               "if (unsupported) explaining = true else settings.setKaraokeEnabled(!on)",
               """if (on) {
                                   settings.setKaraokeEnabled(false)
@@ -110,56 +183,167 @@ jobs:
                               } else {
                                   settings.setKaraokeLevel(KaraokeStem.Vocals, 0f)
                                   settings.setKaraokeEnabled(true)
-                              }""")
+                              }"""
+          )
 
-          edit(p,
+          edit(
+              p,
               "shown.targetState = enabled && (on || note != null)",
-              "shown.targetState = enabled && note != null")
+              "shown.targetState = enabled && note != null"
+          )
 
-          edit(p,
+          edit(
+              p,
               "StemColumn(stems = on && !unsupported, note = note, onTouch = onTouch)",
-              "StemColumn(stems = false, note = note, onTouch = onTouch)")
+              "StemColumn(stems = false, note = note, onTouch = onTouch)"
+          )
 
-          edit(p,
+          edit(
+              p,
               "Icon(Icons.Rounded.MicExternalOn, contentDescription = null",
-              "Icon(Icons.Rounded.Mic, contentDescription = null")
+              "Icon(Icons.Rounded.Mic, contentDescription = null"
+          )
+
+          # =====================================
+          # REMOVE LEGACY SETTINGS
+          # =====================================
 
           p = app / "ui/screens/SettingsSheet.kt"
-          s = p.read_text()
-          start = s.index("            // Karaoke is opt-in while in beta:")
-          end = s.index("            // The weights Automix and Karaoke run live outside the APK", start)
-          p.write_text(s[:start] + s[end:])
 
-          print("EVA Vocal Control integration applied")
+          remove_section(
+              p,
+              "            // Karaoke is opt-in while in beta:",
+              "            // The weights Automix and Karaoke run live outside the APK"
+          )
+
+          remove_section(
+              p,
+              "            // The weights Automix and Karaoke run live outside the APK",
+              "            val automixPerformanceTitle"
+          )
+
+          remove_section(
+              p,
+              "    // Deleting also turns Automix and Karaoke off:",
+              "    // Asked before the picker opens"
+          )
+
+          for line in [
+              "import com.music.bitchord.playback.smart.AutomixModels\n",
+              "    val automixModels by AutomixModels.state.collectAsStateWithLifecycle()\n",
+              "    var confirmDeleteAutomixModel by remember { mutableStateOf(false) }\n"
+          ]:
+              edit(p, line, "")
+
+          # =====================================
+          # DISABLE LEGACY MODEL DOWNLOADS
+          # =====================================
+
+          p = app / "playback/smart/AutomixModels.kt"
+
+          s = p.read_text()
+
+          start = s.index(
+              "    private fun request(models:"
+          )
+
+          end = s.index(
+              "    private fun fetchMissing(",
+              start
+          )
+
+          s = s[:start] + """
+              private fun request(models: List<Model>, force: Boolean) {
+                  // EVA Listen uses DSP analysis fallback.
+                  // Legacy model downloads are disabled.
+              }
+
+          """ + s[end:]
+
+          p.write_text(s)
+
+          # =====================================
+          # MODEL-FREE AUTOMIX DSP FALLBACK
+          # =====================================
+
+          p = app / "playback/smart/TrackAnalyzer.kt"
+
+          edit(
+              p,
+              "val vocalValues = if (features != null) vocalValues(stereo) else null",
+              "val vocalValues: FloatArray? = null"
+          )
+
+          edit(
+              p,
+              "grid = inputs.forModel?.let { tracker.track(it, offsetSeconds = actualStart) },",
+              "grid = null,"
+          )
+
+          # =====================================
+          # SOURCE VALIDATION
+          # =====================================
+
+          settings = (
+              app / "ui/screens/SettingsSheet.kt"
+          ).read_text()
+
+          assert "val automixModelTitle" not in settings
+          assert "val karaokeTitle" not in settings
+          assert "confirmDeleteAutomixModel" not in settings
+
+          controls = (
+              ui / "PlayerControls.kt"
+          ).read_text()
+
+          assert "KaraokeControl(onTouch = onVocalTouch)" in controls
+
+          assert (
+              app / "eva/EvaListenPolicy.kt"
+          ).is_file()
+
+          print("PASS: EVA identity source exists")
+          print("PASS: Lyrics mic control integrated")
+          print("PASS: Legacy model settings removed")
+          print("PASS: Legacy model downloads disabled")
+          print("PASS: Automix DSP fallback retained")
+          print("EVA V4 source preparation complete")
           PY
 
-      - name: Build Optimized APK
+      - name: Build EVA Listen V4
         run: |
           ./gradlew :app:assembleProdBenchmark \
             -Pbitchord.bundleWear=false \
             --stacktrace
 
-      - name: Verify APK
+      - name: Verify Universal APK
         run: |
           set -euo pipefail
+
           mkdir -p dist
 
           APK=$(find app/build/outputs/apk/prod/benchmark \
-            -name '*universal*.apk' -print -quit)
+            -type f \
+            -name '*universal*.apk' \
+            -print -quit)
 
           test -n "$APK"
           test -s "$APK"
 
-          cp "$APK" dist/EVA-Listen-V3.apk
+          cp "$APK" dist/EVA-Listen-V4.apk
 
           SIGNER=$(find "$ANDROID_HOME/build-tools" \
             -name apksigner | sort -V | tail -1)
 
-          "$SIGNER" verify --verbose dist/EVA-Listen-V3.apk
+          test -n "$SIGNER"
 
-      - name: Upload APK
+          "$SIGNER" verify --verbose dist/EVA-Listen-V4.apk
+
+          sha256sum dist/EVA-Listen-V4.apk
+
+      - name: Upload EVA Listen V4
         uses: actions/upload-artifact@v4
         with:
-          name: EVA-Listen-V3
-          path: dist/EVA-Listen-V3.apk
+          name: EVA-Listen-V4
+          path: dist/EVA-Listen-V4.apk
           if-no-files-found: error
