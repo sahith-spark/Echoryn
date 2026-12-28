@@ -1,0 +1,38 @@
+{
+  "protocol": "EPAE",
+  "protocolVersion": 1,
+  "applicationId": "com.sahith.eva.listen",
+  "distribution": "private",
+  "addons": [
+    {
+      "id": "eva.catalogue",
+      "type": "MUSIC_CATALOGUE",
+      "version": 1,
+      "enabled": false
+    },
+    {
+      "id": "eva.lossless",
+      "type": "LOSSLESS_STREAMING",
+      "version": 1,
+      "enabled": false
+    },
+    {
+      "id": "eva.metadata",
+      "type": "METADATA",
+      "version": 1,
+      "enabled": false
+    },
+    {
+      "id": "eva.lyrics",
+      "type": "LYRICS",
+      "version": 1,
+      "enabled": false
+    },
+    {
+      "id": "eva.stems",
+      "type": "STEM_MIXER",
+      "version": 1,
+      "enabled": false
+    }
+  ]
+}
