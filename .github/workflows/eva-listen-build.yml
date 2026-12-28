@@ -1,349 +1,177 @@
 
-name: EVA Listen V4
-
-on:
-  workflow_dispatch:
-
-permissions:
-  contents: read
-
-concurrency:
-  group: eva-listen-v4
-  cancel-in-progress: true
-
-jobs:
-  build:
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout EVA Listen
-        uses: actions/checkout@v4
-        with:
-          ref: eva-listen-rebrand
-
-      - name: Setup Java
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
-
-      - name: Configure Android
-        run: |
-          set -euo pipefail
-          echo "sdk.dir=$ANDROID_HOME" > local.properties
-          rm -f keystore.properties bitchord-release.jks
-          chmod +x gradlew
-
-      - name: Integrate EVA V4
+      - name: EVA V5 Vocal Control
         run: |
           python3 - <<'PY'
           from pathlib import Path
 
-          ui = Path(
+          p = Path(
               "sharedUi/src/jvmSharedMain/kotlin/"
-              "com/music/bitchord/ui/player"
+              "com/music/bitchord/ui/player/KaraokeControl.kt"
           )
-
-          app = Path(
-              "app/src/main/java/com/music/bitchord"
-          )
-
-          def edit(path, old, new, count=1):
-              s = path.read_text()
-              actual = s.count(old)
-
-              assert actual == count, (
-                  f"Source mismatch: {path}\n"
-                  f"Expected: {count}, Found: {actual}"
-              )
-
-              path.write_text(s.replace(old, new))
-
-          def remove_section(path, first, last):
-              s = path.read_text()
-              start = s.index(first)
-              end = s.index(last, start)
-              path.write_text(s[:start] + s[end:])
-
-          # =====================================
-          # ALWAYS AVAILABLE VOCAL CONTROL
-          # =====================================
-
-          p = app / "data/settings/AppSettings.kt"
-
-          edit(
-              p,
-              "val karaokeFeature = MutableStateFlow(false)",
-              "val karaokeFeature = MutableStateFlow(true)"
-          )
-
-          edit(
-              p,
-              "karaokeFeature.value = prefs.getBoolean(KEY_KARAOKE_FEATURE, false)",
-              "karaokeFeature.value = true"
-          )
-
-          # =====================================
-          # REMOVE OLD LYRICS KARAOKE POSITION
-          # =====================================
-
-          p = ui / "NowPlayingScreen.kt"
-
-          edit(
-              p,
-              "    val karaokeFeature by PlayerSettings.karaokeFeature.collectAsStateWithLifecycle()\n",
-              ""
-          )
-
-          edit(
-              p,
-              "lyricsTranslation, lyrics, karaokeFeature, left =",
-              "lyricsTranslation, lyrics, false, left =",
-              4
-          )
-
-          edit(
-              p,
-              "            onOpenListenTogetherMembers = openListenTogetherMembers,\n        )",
-              "            onOpenListenTogetherMembers = openListenTogetherMembers,\n"
-              "            onVocalTouch = { lyricsControlsTouches++ },\n"
-              "        )"
-          )
-
-          # =====================================
-          # LYRICS MIC BUTTON
-          # =====================================
-
-          p = ui / "PlayerControls.kt"
-
-          edit(
-              p,
-              "    onOpenListenTogetherMembers: () -> Unit,\n) {\n    val showPartyButton",
-              "    onOpenListenTogetherMembers: () -> Unit,\n"
-              "    onVocalTouch: () -> Unit = {},\n"
-              ") {\n    val showPartyButton"
-          )
-
-          edit(
-              p,
-              "    val inParty = rememberPartyBadge().inParty",
-              """    val vocalAvailable by PlayerSettings.karaokeFeature.collectAsStateWithLifecycle()
-              val vocalVisible = lyricsOpen && vocalAvailable
-              val vocalWidth = if (vocalVisible) BOTTOM_ACTION_SIZE else 0.dp
-              val inParty = rememberPartyBadge().inParty"""
-          )
-
-          for n in (2, 3):
-              edit(
-                  p,
-                  f"maxWidth - BOTTOM_ACTION_SIZE * 2 - pillWidth({n})",
-                  f"maxWidth - BOTTOM_ACTION_SIZE * 2 - pillWidth({n}) - vocalWidth"
-              )
-
-          edit(
-              p,
-              """            OutputPartyPill(
-                          onOutput = onOpenOutput,
-                          onParty = onListenTogether,
-                          onOpenMembers = onOpenListenTogetherMembers,
-                      )""",
-              """            Row(verticalAlignment = Alignment.CenterVertically) {
-                          if (vocalVisible) {
-                              Box(
-                                  Modifier.size(BOTTOM_ACTION_SIZE),
-                                  contentAlignment = Alignment.Center
-                              ) {
-                                  KaraokeControl(onTouch = onVocalTouch)
-                              }
-                          }
-                          OutputPartyPill(
-                              onOutput = onOpenOutput,
-                              onParty = onListenTogether,
-                              onOpenMembers = onOpenListenTogetherMembers,
-                          )
-                      }"""
-          )
-
-          # =====================================
-          # DIRECT MIC ON / OFF
-          # =====================================
-
-          p = ui / "KaraokeControl.kt"
-
-          edit(
-              p,
-              "if (unsupported) explaining = true else settings.setKaraokeEnabled(!on)",
-              """if (on) {
-                                  settings.setKaraokeEnabled(false)
-                              } else if (unsupported) {
-                                  explaining = true
-                              } else {
-                                  settings.setKaraokeLevel(KaraokeStem.Vocals, 0f)
-                                  settings.setKaraokeEnabled(true)
-                              }"""
-          )
-
-          edit(
-              p,
-              "shown.targetState = enabled && (on || note != null)",
-              "shown.targetState = enabled && note != null"
-          )
-
-          edit(
-              p,
-              "StemColumn(stems = on && !unsupported, note = note, onTouch = onTouch)",
-              "StemColumn(stems = false, note = note, onTouch = onTouch)"
-          )
-
-          edit(
-              p,
-              "Icon(Icons.Rounded.MicExternalOn, contentDescription = null",
-              "Icon(Icons.Rounded.Mic, contentDescription = null"
-          )
-
-          # =====================================
-          # REMOVE LEGACY SETTINGS
-          # =====================================
-
-          p = app / "ui/screens/SettingsSheet.kt"
-
-          remove_section(
-              p,
-              "            // Karaoke is opt-in while in beta:",
-              "            // The weights Automix and Karaoke run live outside the APK"
-          )
-
-          remove_section(
-              p,
-              "            // The weights Automix and Karaoke run live outside the APK",
-              "            val automixPerformanceTitle"
-          )
-
-          remove_section(
-              p,
-              "    // Deleting also turns Automix and Karaoke off:",
-              "    // Asked before the picker opens"
-          )
-
-          for line in [
-              "import com.music.bitchord.playback.smart.AutomixModels\n",
-              "    val automixModels by AutomixModels.state.collectAsStateWithLifecycle()\n",
-              "    var confirmDeleteAutomixModel by remember { mutableStateOf(false) }\n"
-          ]:
-              edit(p, line, "")
-
-          # =====================================
-          # DISABLE LEGACY MODEL DOWNLOADS
-          # =====================================
-
-          p = app / "playback/smart/AutomixModels.kt"
 
           s = p.read_text()
 
+          def edit(old, new):
+              global s
+              assert s.count(old) == 1, old
+              s = s.replace(old, new)
+
+          edit(
+              "import androidx.compose.material.icons.rounded.Mic\n",
+              "import androidx.compose.material.icons.rounded.Mic\n"
+              "import androidx.compose.material.icons.rounded.MicOff\n"
+              "import androidx.compose.foundation.layout.height\n"
+          )
+
+          edit(
+              "var explaining by remember { mutableStateOf(false) }",
+              """var explaining by remember { mutableStateOf(false) }
+              var panelOpen by remember { mutableStateOf(false) }"""
+          )
+
+          edit(
+              "if (on) {\n",
+              "panelOpen = true\n                    if (on) {\n"
+          )
+
+          edit(
+              "Icon(Icons.Rounded.Mic, contentDescription = null",
+              "Icon(if (on) Icons.Rounded.MicOff else Icons.Rounded.Mic, contentDescription = null"
+          )
+
+          edit(
+              "shown.targetState = enabled && note != null",
+              "shown.targetState = enabled && (panelOpen || note != null)"
+          )
+
+          edit(
+              "StemColumn(stems = false, note = note, onTouch = onTouch)",
+              """StemColumn(
+                                  stems = !unsupported,
+                                  note = note,
+                                  onTouch = onTouch,
+                                  onClose = { panelOpen = false },
+                              )"""
+          )
+
           start = s.index(
-              "    private fun request(models:"
+              "@Composable\nprivate fun StemColumn("
           )
 
           end = s.index(
-              "    private fun fetchMissing(",
+              "@Composable\nprivate fun StemRow(",
               start
           )
 
           s = s[:start] + """
-              private fun request(models: List<Model>, force: Boolean) {
-                  // EVA Listen uses DSP analysis fallback.
-                  // Legacy model downloads are disabled.
+          @Composable
+          private fun StemColumn(
+              stems: Boolean,
+              note: String?,
+              onTouch: () -> Unit,
+              onClose: () -> Unit,
+          ) {
+              val settings = PlayerSettings
+              val active by settings.karaokeEnabled.collectAsStateWithLifecycle()
+              val mix by settings.karaokeMix.collectAsStateWithLifecycle()
+              val level = if (active) mix.vocals else 1f
+
+              Column(
+                  modifier = Modifier
+                      .width(220.dp)
+                      .clip(androidx.compose.foundation.shape.RoundedCornerShape(18.dp))
+                      .background(Color.Black.copy(alpha = 0.72f))
+                      .padding(12.dp),
+                  verticalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                  Text(
+                      "EVA Vocal Control",
+                      color = Color.White,
+                      fontSize = 15.sp
+                  )
+
+                  Text(
+                      if (active) "Mic OFF" else "Mic ON",
+                      color = Color.White,
+                      fontSize = 12.sp
+                  )
+
+                  Text(
+                      "Main singer (estimate)  ${(level * 100).roundToInt()}%",
+                      color = Color.White,
+                      fontSize = 12.sp
+                  )
+
+                  if (stems) {
+                      ThinSlider(
+                          value = level,
+                          onValueChange = { value ->
+                              onTouch()
+                              val gain = value.coerceIn(0f, 1f)
+
+                              settings.setKaraokeLevel(
+                                  KaraokeStem.Vocals,
+                                  gain
+                              )
+
+                              settings.setKaraokeEnabled(gain < 1f)
+                          },
+                          modifier = Modifier.width(196.dp),
+                          idleHeight = 6.dp,
+                          activeHeight = 10.dp
+                      )
+                  }
+
+                  for (label in listOf(
+                      "Singer echo / reverb",
+                      "Chorus",
+                      "Hidden vocal layers"
+                  )) {
+                      Text(
+                          "$label - Locked",
+                          color = Color.White.copy(alpha = 0.55f),
+                          fontSize = 12.sp
+                      )
+
+                      Box(
+                          Modifier
+                              .width(196.dp)
+                              .height(5.dp)
+                              .clip(CircleShape)
+                              .background(
+                                  Color.White.copy(alpha = 0.16f)
+                              )
+                      )
+                  }
+
+                  if (note != null) {
+                      Text(
+                          note,
+                          color = Color.White,
+                          fontSize = 11.sp
+                      )
+                  }
+
+                  Text(
+                      "0% = maximum DSP reduction",
+                      color = Color.White.copy(alpha = 0.65f),
+                      fontSize = 10.sp
+                  )
+
+                  Text(
+                      "Close",
+                      color = Color.White,
+                      fontSize = 12.sp,
+                      modifier = Modifier
+                          .clickable { onClose() }
+                          .padding(4.dp)
+                  )
               }
+          }
 
           """ + s[end:]
 
           p.write_text(s)
 
-          # =====================================
-          # MODEL-FREE AUTOMIX DSP FALLBACK
-          # =====================================
-
-          p = app / "playback/smart/TrackAnalyzer.kt"
-
-          edit(
-              p,
-              "val vocalValues = if (features != null) vocalValues(stereo) else null",
-              "val vocalValues: FloatArray? = null"
-          )
-
-          edit(
-              p,
-              "grid = inputs.forModel?.let { tracker.track(it, offsetSeconds = actualStart) },",
-              "grid = null,"
-          )
-
-          # =====================================
-          # SOURCE VALIDATION
-          # =====================================
-
-          settings = (
-              app / "ui/screens/SettingsSheet.kt"
-          ).read_text()
-
-          assert "val automixModelTitle" not in settings
-          assert "val karaokeTitle" not in settings
-          assert "confirmDeleteAutomixModel" not in settings
-
-          controls = (
-              ui / "PlayerControls.kt"
-          ).read_text()
-
-          assert "KaraokeControl(onTouch = onVocalTouch)" in controls
-
-          assert (
-              app / "eva/EvaListenPolicy.kt"
-          ).is_file()
-
-          print("PASS: EVA identity source exists")
-          print("PASS: Lyrics mic control integrated")
-          print("PASS: Legacy model settings removed")
-          print("PASS: Legacy model downloads disabled")
-          print("PASS: Automix DSP fallback retained")
-          print("EVA V4 source preparation complete")
+          print("PASS: EVA V5 Vocal Control UI prepared")
           PY
-
-      - name: Build EVA Listen V4
-        run: |
-          ./gradlew :app:assembleProdBenchmark \
-            -Pbitchord.bundleWear=false \
-            --stacktrace
-
-      - name: Verify Universal APK
-        run: |
-          set -euo pipefail
-
-          mkdir -p dist
-
-          APK=$(find app/build/outputs/apk/prod/benchmark \
-            -type f \
-            -name '*universal*.apk' \
-            -print -quit)
-
-          test -n "$APK"
-          test -s "$APK"
-
-          cp "$APK" dist/EVA-Listen-V4.apk
-
-          SIGNER=$(find "$ANDROID_HOME/build-tools" \
-            -name apksigner | sort -V | tail -1)
-
-          test -n "$SIGNER"
-
-          "$SIGNER" verify --verbose dist/EVA-Listen-V4.apk
-
-          sha256sum dist/EVA-Listen-V4.apk
-
-      - name: Upload EVA Listen V4
-        uses: actions/upload-artifact@v4
-        with:
-          name: EVA-Listen-V4
-          path: dist/EVA-Listen-V4.apk
-          if-no-files-found: error
