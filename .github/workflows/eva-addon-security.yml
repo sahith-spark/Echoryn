@@ -1,0 +1,117 @@
+name: EVA Add-on Security Verification
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: eva-listen-rebrand
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Verify private addon manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          DIR=app/src/main/assets/eva-addons
+
+          test -f "$DIR/manifest.json"
+          test -f "$DIR/manifest.sig"
+          test -f "$DIR/trusted-public-key.txt"
+
+          cat > /tmp/EvaAddonTest.kt <<'EOF'
+          import com.music.bitchord.eva.EvaAddonSecurity
+          import java.io.File
+
+          fun main() {
+              val dir = File("app/src/main/assets/eva-addons")
+
+              val manifest = File(dir, "manifest.json").readBytes()
+              val signature = File(dir, "manifest.sig").readText().trim()
+              val key = File(dir, "trusted-public-key.txt").readText().trim()
+
+              val verified = EvaAddonSecurity.SecurityResult.VERIFIED
+
+              fun verify(data: ByteArray, sig: String, publicKey: String) =
+                  EvaAddonSecurity.verifyManifest(data, sig, publicKey)
+
+              check(verify(manifest, signature, key) == verified)
+              println("PASS: Genuine signed manifest")
+
+              val modified = manifest.copyOf()
+              modified[0] = (modified[0].toInt() xor 1).toByte()
+
+              check(verify(modified, signature, key) != verified)
+              println("PASS: Tampered manifest rejected")
+
+              check(verify(manifest, "", key) != verified)
+              println("PASS: Unsigned manifest rejected")
+
+              check(verify(manifest, signature, "invalid") != verified)
+              println("PASS: Invalid key rejected")
+
+              check(verify(byteArrayOf(), signature, key) != verified)
+              println("PASS: Empty manifest rejected")
+
+              check(verify(ByteArray(262145), signature, key) != verified)
+              println("PASS: Oversized manifest rejected")
+
+              println("EVA ADDON SECURITY TESTS PASSED")
+          }
+          EOF
+
+          command -v kotlinc
+
+          kotlinc \
+            app/src/main/java/com/music/bitchord/eva/EvaAddonSecurity.kt \
+            /tmp/EvaAddonTest.kt \
+            -include-runtime \
+            -d /tmp/eva-addon-test.jar
+
+          java -jar /tmp/eva-addon-test.jar
+
+      - name: Verify private addon configuration
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          p = Path("app/src/main/assets/eva-addons/manifest.json")
+          data = json.loads(p.read_text())
+
+          assert data["protocol"] == "EPAE"
+          assert data["protocolVersion"] == 1
+          assert data["applicationId"] == "com.sahith.eva.listen"
+          assert data["distribution"] == "private"
+
+          approved = {
+              "eva.catalogue": "MUSIC_CATALOGUE",
+              "eva.lossless": "LOSSLESS_STREAMING",
+              "eva.metadata": "METADATA",
+              "eva.lyrics": "LYRICS",
+              "eva.stems": "STEM_MIXER"
+          }
+
+          addons = data["addons"]
+
+          assert len(addons) == len(approved)
+          assert {a["id"]: a["type"] for a in addons} == approved
+
+          for addon in addons:
+              assert addon["enabled"] is False
+              assert addon["version"] == 1
+
+          print("PASS: Approved private addon configuration")
+          PY
