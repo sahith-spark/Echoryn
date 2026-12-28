@@ -1,0 +1,138 @@
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$url = 'https://raw.githubusercontent.com/sahith-spark/Echoryn/main/.github/workflows/eva-listen-build.yml'
+$tmp = [IO.Path]::GetTempFileName()
+try {
+    Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $tmp
+    $source = [IO.File]::ReadAllText($tmp, [Text.Encoding]::UTF8)
+} finally {
+    Remove-Item $tmp -ErrorAction SilentlyContinue
+}
+$source = $source.Replace("`r`n", "`n")
+if (-not $source.StartsWith('name: EVA Listen V9')) { throw 'Unexpected V9 workflow. No file written.' }
+$anchor = '      - name: Build EVA Listen V9'
+if ([regex]::Matches($source, [regex]::Escape($anchor)).Count -ne 1) { throw 'V9 build step missing or duplicated.' }
+$step = @'
+      - name: Integrate EVA RAW reference sound
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          base = Path('app/src/main/java/com/music/bitchord/playback')
+          audio = base / 'audio'
+          assert (audio / 'EvaRawSignature.kt').is_file(), 'Commit EvaRawSignature.kt first'
+
+          def edit(path, replacements):
+              s = path.read_text(encoding='utf-8')
+              for old, new in replacements:
+                  assert s.count(old) == 1, f'Source mismatch: {path}: {old[:100]}'
+                  s = s.replace(old, new, 1)
+              path.write_text(s, encoding='utf-8')
+
+          edit(audio / 'DspChain.kt', [
+              ('    val karaoke: KaraokeProcessor = KaraokeProcessor(),',
+               '    val karaoke: KaraokeProcessor = KaraokeProcessor(),\n    private val enableEvaRaw: Boolean = false,'),
+              ('    private var processCounter: Long = 0L',
+               '    private var processCounter: Long = 0L\n    private val evaRaw = EvaRawSignature()\n    var evaRawActive: Boolean = false\n        private set'),
+              ('        this.currentSampleRate = sampleRate',
+               '        this.currentSampleRate = sampleRate\n        evaRawActive = enableEvaRaw && sampleRate in 8000..384000 && channelCount in 1..2\n        if (evaRawActive) evaRaw.configure(sampleRate, channelCount) else evaRaw.reset()'),
+              ('        karaoke.process(block)',
+               '        karaoke.process(block)\n        if (evaRawActive) evaRaw.process(block.samples, block.frameCount)'),
+              ('equalizerShaping = equalizer.isShaping,',
+               'equalizerShaping = equalizer.isShaping || evaRawActive,'),
+              ('    override fun flush() {',
+               '    override fun flush() {\n        evaRaw.flush()'),
+              ('    override fun reset() {',
+               '    override fun reset() {\n        evaRaw.reset()\n        evaRawActive = false'),
+          ])
+          edit(base / 'PlaybackService.kt', [
+              ('val dspChain = DspChain(spatial, equalizer, transition, loudness, karaoke)',
+               'val dspChain = DspChain(spatial, equalizer, transition, loudness, karaoke, enableEvaRaw = true)'),
+          ])
+          edit(audio / 'PrecisionAudioSink.kt', [
+              ('    private var processCounter: Long = 0L',
+               '    private var processCounter: Long = 0L\n    private var reportedAudible = false'),
+              ('        activeFormat = format',
+               '        activeFormat = format\n        reportedAudible = false'),
+              ('        val channelCount = audioBlock.channelCount\n        val bytesPerFrame = inEncoding.bytesPerFrame(channelCount)',
+               '        val audibleNow = isAudible()\n        if (audibleNow && !reportedAudible) publishTelemetry(inEncoding, outEncoding)\n        reportedAudible = audibleNow\n\n        val channelCount = audioBlock.channelCount\n        val bytesPerFrame = inEncoding.bytesPerFrame(channelCount)'),
+              ('dither = outEncoding == PcmEncoding.PCM_16BIT && inEncoding != PcmEncoding.PCM_16BIT,',
+               'dither = outEncoding == PcmEncoding.PCM_16BIT && (inEncoding != PcmEncoding.PCM_16BIT || dspChain.evaRawActive),'),
+              ('    private fun publishOutputExactness(source: PcmEncoding, target: PcmEncoding) {',
+               '    private fun publishOutputExactness(source: PcmEncoding, target: PcmEncoding) {\n        if (dspChain.evaRawActive) {\n            AudioOutputStatus.publishOutputExactness(exact = false, detail = "EVA RAW modifies PCM samples")\n            return\n        }'),
+              ('            decoderOutputEncoding = encodingLabel(mapFromPcmEncoding(inEncoding)),\n            dspFormat = "Float32",',
+               '            decoderOutputEncoding = encodingLabel(mapFromPcmEncoding(inEncoding)),\n            dspFormat = if (dspChain.evaRawActive) "Float32 / EVA RAW" else "Float32",'),
+          ])
+          assert 'BitPerfectRoutingSink(precision,' in (base / 'PlaybackService.kt').read_text()
+          print('PASS: EVA RAW enabled on normal mono/stereo PCM path; exclusive sink preserved')
+          PY
+
+      - name: Test EVA RAW algorithm
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > /tmp/EvaRawTest.kt <<'KT'
+          import com.music.bitchord.playback.audio.EvaRawSignature
+          import kotlin.math.*
+
+          fun main() {
+              for (rate in listOf(44100, 48000, 96000, 192000)) {
+                  val frames = rate / 2
+                  fun tone(hz: Double): FloatArray = FloatArray(frames * 2) { i ->
+                      (0.35 * sin(2 * PI * hz * (i / 2) / rate)).toFloat()
+                  }
+                  fun processed(input: FloatArray): FloatArray {
+                      val out = input.copyOf()
+                      val engine = EvaRawSignature()
+                      engine.configure(rate, 2)
+                      engine.process(out, frames)
+                      check(out.all { it.isFinite() })
+                      for (i in 0 until frames) check(out[2*i] == out[2*i+1])
+                      return out
+                  }
+                  fun db(input: FloatArray, output: FloatArray): Double {
+                      val start = input.size / 2
+                      val a = (start until input.size).sumOf { input[it].toDouble().pow(2) }
+                      val b = (start until output.size).sumOf { output[it].toDouble().pow(2) }
+                      return 10 * log10(b / a)
+                  }
+                  val bass = tone(60.0)
+                  val high = tone(6000.0)
+                  val bassDb = db(bass, processed(bass))
+                  val highDb = db(high, processed(high))
+                  check(bassDb in -5.0..-0.5) { "Unexpected bass gain: $bassDb" }
+                  check(abs(highDb) < 0.2) { "Unexpected high gain: $highDb" }
+                  val silent = FloatArray(frames * 2)
+                  check(processed(silent).all { it == 0f })
+                  val whole = processed(bass)
+                  val chunked = bass.copyOf()
+                  val e = EvaRawSignature()
+                  e.configure(rate, 2)
+                  var at = 0
+                  while (at < frames) {
+                      val count = minOf(257, frames - at)
+                      val part = chunked.copyOfRange(at * 2, (at + count) * 2)
+                      e.process(part, count)
+                      part.copyInto(chunked, at * 2)
+                      at += count
+                  }
+                  check(whole.contentEquals(chunked))
+                  println("PASS: ${rate} Hz; bass $bassDb dB; 6 kHz $highDb dB; stereo, silence, continuity")
+              }
+              println("EVA RAW ALGORITHM TESTS PASSED")
+          }
+          KT
+          command -v kotlinc
+          kotlinc app/src/main/java/com/music/bitchord/playback/audio/EvaRawSignature.kt /tmp/EvaRawTest.kt -include-runtime -d /tmp/eva-raw-test.jar
+          java -jar /tmp/eva-raw-test.jar
+'@
+$step = $step.Replace("`r`n", "`n")
+$v10 = $source.Replace($anchor, $step + "`n" + $anchor)
+$v10 = $v10.Replace('V9', 'V10').Replace('eva-listen-v9', 'eva-listen-v10')
+# Keep workflow under a new name; do not overwrite V9.
+$desktop = [Environment]::GetFolderPath('Desktop')
+$out = Join-Path $desktop 'eva-listen-v10.yml'
+[IO.File]::WriteAllText($out, $v10, (New-Object System.Text.UTF8Encoding -ArgumentList $false))
+Write-Host "EVA V10 WORKFLOW CREATED: $out" -ForegroundColor Green
+notepad.exe $out
