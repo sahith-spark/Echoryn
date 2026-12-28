@@ -1,0 +1,168 @@
+name: EVA Private Music Server Tests
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: eva-listen-rebrand
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Test EVA Private Music Server
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd eva-server
+
+          python - <<'PY'
+          import os
+          import sys
+          import json
+          import time
+          import secrets
+          import tempfile
+          import subprocess
+          import urllib.request
+          import urllib.error
+
+          from pathlib import Path
+
+          token = secrets.token_urlsafe(48)
+
+          with tempfile.TemporaryDirectory() as tmp:
+              catalogue = Path(tmp) / "catalogue.json"
+
+              tracks = [
+                  {
+                      "id": "eva_test_001",
+                      "title": "EVA Test Audio",
+                      "artist": "EVA Research",
+                      "album": "Verification",
+                      "format": "flac",
+                      "url": "https://example.com/test.flac"
+                  }
+              ]
+
+              catalogue.write_text(
+                  json.dumps(tracks),
+                  encoding="utf-8"
+              )
+
+              env = os.environ.copy()
+              env["EVA_SERVER_TOKEN"] = token
+              env["EVA_CATALOGUE"] = str(catalogue)
+
+              server = subprocess.Popen(
+                  [sys.executable, "server.py"],
+                  env=env
+              )
+
+              def request(path, auth=None):
+                  headers = {}
+
+                  if auth is not None:
+                      headers["Authorization"] = "Bearer " + auth
+
+                  req = urllib.request.Request(
+                      "http://127.0.0.1:8765" + path,
+                      headers=headers
+                  )
+
+                  try:
+                      with urllib.request.urlopen(
+                          req, timeout=5
+                      ) as response:
+                          return response.status, json.load(response)
+
+                  except urllib.error.HTTPError as error:
+                      return error.code, json.load(error)
+
+              try:
+                  for attempt in range(50):
+                      try:
+                          request("/manifest.json", token)
+                          break
+                      except OSError:
+                          if server.poll() is not None:
+                              raise RuntimeError("Server stopped")
+                          time.sleep(0.1)
+                  else:
+                      raise RuntimeError("Server unavailable")
+
+                  status, _ = request("/manifest.json")
+                  assert status == 401
+                  print("PASS: Unauthorized access blocked")
+
+                  status, _ = request("/manifest.json", "wrong")
+                  assert status == 401
+                  print("PASS: Invalid token blocked")
+
+                  status, data = request("/manifest.json", token)
+                  assert status == 200
+                  assert data["id"] == "eva.catalogue"
+                  assert data["checkValidLossless"] is False
+                  print("PASS: EVA addon manifest")
+
+                  status, data = request("/search?q=EVA", token)
+                  assert status == 200
+                  assert len(data["tracks"]) == 1
+                  print("PASS: Music search")
+
+                  status, data = request("/search?q=unknown", token)
+                  assert status == 200
+                  assert data["tracks"] == []
+                  print("PASS: Unknown song handling")
+
+                  status, data = request(
+                      "/stream/eva_test_001", token
+                  )
+                  assert status == 200
+                  assert data["codec"] == "flac"
+                  assert data["url"] == tracks[0]["url"]
+                  print("PASS: FLAC URL resolution")
+
+                  status, _ = request(
+                      "/stream/eva_test_001"
+                  )
+                  assert status == 401
+                  print("PASS: Private stream API protected")
+
+                  status, _ = request(
+                      "/stream/unknown", token
+                  )
+                  assert status == 404
+                  print("PASS: Invalid track rejected")
+
+                  tracks[0]["url"] = "http://example.com/test.flac"
+
+                  catalogue.write_text(
+                      json.dumps(tracks),
+                      encoding="utf-8"
+                  )
+
+                  status, _ = request("/search?q=EVA", token)
+                  assert status == 503
+                  print("PASS: Insecure stream URL rejected")
+
+                  print("ALL EVA SERVER TESTS PASSED")
+
+              finally:
+                  server.terminate()
+                  try:
+                      server.wait(timeout=5)
+                  except subprocess.TimeoutExpired:
+                      server.kill()
+                      server.wait()
+          PY
