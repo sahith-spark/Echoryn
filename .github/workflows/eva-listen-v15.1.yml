@@ -1081,29 +1081,48 @@ jobs:
         run: |
           ./gradlew :app:assembleProdBenchmark \
             -Pbitchord.bundleWear=false --stacktrace
-      - name: Verify universal APK
+      - name: Sign and verify universal APK
+        shell: bash
+        env:
+          EVA_SIGNING_PASSWORD: ${{ secrets.EVA_SIGNING_PASSWORD }}
         run: |
           set -euo pipefail
           mkdir -p dist
           APK=$(find app/build/outputs/apk/prod/benchmark -type f -name '*universal*.apk' -print -quit)
-          test -n "$APK"
-          test -s "$APK"
-          cp "$APK" dist/EVAListen-v15.1.0.apk
+          test -n "$APK" && test -s "$APK" || { echo 'ERROR: universal APK not found'; exit 1; }
           SIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
           test -n "$SIGNER"
-          "$SIGNER" verify --verbose dist/EVAListen-v15.1.0.apk
-          "$SIGNER" verify --print-certs dist/EVAListen-v15.1.0.apk > dist/signing-certificate.txt
-          CERT=$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' dist/signing-certificate.txt | tr '[:upper:]' '[:lower:]')
-          test "$CERT" = "$(cat "$RUNNER_TEMP/eva-signing-cert.sha256")"
+          test -s eva-signing.p12
+          test -n "$EVA_SIGNING_PASSWORD"
+          # Explicitly sign the final distribution APK with the permanent key.
+          # Never publish a runner/debug-signed artifact as an update.
+          "$SIGNER" sign --ks eva-signing.p12 --ks-type PKCS12 \
+            --ks-key-alias eva-listen --ks-pass env:EVA_SIGNING_PASSWORD \
+            --key-pass env:EVA_SIGNING_PASSWORD --v4-signing-enabled false \
+            --out dist/EVAListen-v15.1.0.apk "$APK"
+          "$SIGNER" verify --verbose --print-certs dist/EVAListen-v15.1.0.apk | tee dist/signing-certificate.txt
+          CERT=$(awk -F ': ' '/^Signer #1 certificate SHA-256 digest:/ {print $2}' dist/signing-certificate.txt | tr -d '[:space:]:' | tr '[:upper:]' '[:lower:]')
+          EXPECTED=$(tr -d '[:space:]:' < "$RUNNER_TEMP/eva-signing-cert.sha256" | tr '[:upper:]' '[:lower:]')
+          [[ "$CERT" =~ ^[a-f0-9]{64}$ ]] || { echo 'ERROR: APK certificate digest missing or invalid'; exit 1; }
+          [[ "$EXPECTED" =~ ^[a-f0-9]{64}$ ]] || { echo 'ERROR: expected certificate digest missing or invalid'; exit 1; }
+          [[ "$CERT" == "$EXPECTED" ]] || { echo "ERROR: signing certificate mismatch (expected $EXPECTED, got $CERT)"; exit 1; }
+          echo 'PASS: permanent EVA signing certificate matches'
           AAPT=$(find "$ANDROID_HOME/build-tools" -name aapt | sort -V | tail -1)
+          test -n "$AAPT"
           "$AAPT" dump badging dist/EVAListen-v15.1.0.apk > /tmp/eva-badging.txt
-          grep -F "package: name='com.sahith.eva.listen.stable' versionCode='48' versionName='15.1.0'" /tmp/eva-badging.txt
+          PACKAGE_LINE=$(grep '^package:' /tmp/eva-badging.txt)
+          printf '%s\n' "$PACKAGE_LINE"
+          [[ "$PACKAGE_LINE" == *"name='com.sahith.eva.listen.stable'"* ]] || { echo 'ERROR: wrong package ID'; exit 1; }
+          [[ "$PACKAGE_LINE" == *"versionCode='48'"* ]] || { echo 'ERROR: wrong versionCode'; exit 1; }
+          [[ "$PACKAGE_LINE" == *"versionName='15.1.0'"* ]] || { echo 'ERROR: wrong versionName'; exit 1; }
+          echo 'PASS: package ID and version verified'
           sha256sum dist/EVAListen-v15.1.0.apk
           unzip -tq dist/EVAListen-v15.1.0.apk
           unzip -Z1 dist/EVAListen-v15.1.0.apk | grep -Fx 'lib/arm64-v8a/libsdengine.so'
           unzip -Z1 dist/EVAListen-v15.1.0.apk | grep -Fx 'lib/arm64-v8a/libmp3lame.so'
           unzip -Z1 dist/EVAListen-v15.1.0.apk | grep -Fx 'lib/arm64-v8a/libstemffmpeg.so'
           unzip -p dist/EVAListen-v15.1.0.apk assets/eva-stems/ggml-model-htdemucs-6s-f16.bin | sha256sum | grep -F '09704f4ceae204e56e77d5eefd6ac71d7275be81fd507e6913371d59abcee856'
+          echo 'PASS: APK archive, native libraries and model verified'
       - name: Collect encoder corresponding source and notices
         run: |
           set -euo pipefail
