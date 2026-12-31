@@ -1101,7 +1101,7 @@ jobs:
             --key-pass env:EVA_SIGNING_PASSWORD --v4-signing-enabled false \
             --out dist/EVAListen-v15.1.0.apk "$APK"
           "$SIGNER" verify --verbose --print-certs dist/EVAListen-v15.1.0.apk | tee dist/signing-certificate.txt
-          CERT=$(awk -F ': ' '/^Signer #1 certificate SHA-256 digest:/ {print $2}' dist/signing-certificate.txt | tr -d '[:space:]:' | tr '[:upper:]' '[:lower:]')
+          CERT=$(sed -nE 's/^.*Signer( #[0-9]+)?[: ]+certificate SHA-256 digest: ([[:xdigit:]:]+)[[:space:]]*$/\2/p' dist/signing-certificate.txt | tr -d ':' | tr '[:upper:]' '[:lower:]' | sort -u)
           EXPECTED=$(tr -d '[:space:]:' < "$RUNNER_TEMP/eva-signing-cert.sha256" | tr '[:upper:]' '[:lower:]')
           [[ "$CERT" =~ ^[a-f0-9]{64}$ ]] || { echo 'ERROR: APK certificate digest missing or invalid'; exit 1; }
           [[ "$EXPECTED" =~ ^[a-f0-9]{64}$ ]] || { echo 'ERROR: expected certificate digest missing or invalid'; exit 1; }
