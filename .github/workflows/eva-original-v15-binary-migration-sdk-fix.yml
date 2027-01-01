@@ -1,0 +1,146 @@
+name: EVA Original V15 - Binary Migration SDK Fix
+on:
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+jobs:
+  migrate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Prepare Android signing tools from hosted SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          test -d "$SDK"
+          TOOLS="$SDK/build-tools/36.0.0"
+          if [[ ! -x "$TOOLS/apksigner" || ! -x "$TOOLS/zipalign" || ! -x "$TOOLS/aapt2" ]]; then
+            MANAGER=$(command -v sdkmanager || true)
+            if [[ -z "$MANAGER" ]]; then
+              MANAGER=$(find "$SDK/cmdline-tools" -type f -path '*/bin/sdkmanager' | sort -V | tail -n 1)
+            fi
+            test -n "$MANAGER" && test -x "$MANAGER"
+            "$MANAGER" --sdk_root="$SDK" "build-tools;36.0.0"
+          fi
+          for tool in apksigner zipalign aapt2; do
+            test -x "$TOOLS/$tool"
+          done
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          "$TOOLS/apksigner" version
+          echo 'PASS: signing tools available; no obsolete SDK tools package requested'
+      - name: Retrieve exact approved original V15 APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download 52505317115 --repo sahith-spark/Echoryn --name EVA-Listen-V15 --dir original
+          echo '97d8dd461075f3d49828aeb2f42cd09b6ce58ea0307fdaf908e7ed6acde0886a  original/EVA-Listen-V15.apk' | sha256sum -c -
+      - name: Migrate package identity without recompiling
+        run: |
+          set -euo pipefail
+          cat > clone_v15.py <<'PYTHON'
+          import hashlib, pathlib, re, struct, sys, zipfile
+          
+          EXPECTED = '97d8dd461075f3d49828aeb2f42cd09b6ce58ea0307fdaf908e7ed6acde0886a'
+          OLD = 'com.sahith.eva.listen.benchmark'.encode('utf-16le')
+          NEW = 'com.sahith.eva.listen.permanent'.encode('utf-16le')
+          assert len(OLD) == len(NEW)
+          ALLOWED = {'AndroidManifest.xml': 6, 'resources.arsc': 1}
+          
+          def sha(data):
+              return hashlib.sha256(data).hexdigest()
+          
+          def sig_entry(name):
+              return bool(re.fullmatch(r'META-INF/(?:MANIFEST\.MF|[^/]+\.(?:SF|RSA|DSA|EC)|SIG-[^/]+)', name, re.I))
+          
+          def check_source(path):
+              assert sha(pathlib.Path(path).read_bytes()) == EXPECTED, 'Not the exact approved original V15 APK'
+          
+          def expected_entry(name, data):
+              if name in ALLOWED:
+                  assert data.count(OLD) == ALLOWED[name], (name, 'unexpected original package count')
+                  assert NEW not in data
+                  return data.replace(OLD, NEW)
+              return data
+          
+          def verify(original, clone):
+              check_source(original)
+              with zipfile.ZipFile(original) as a, zipfile.ZipFile(clone) as b:
+                  aa = [n for n in a.namelist() if not sig_entry(n)]
+                  bb = [n for n in b.namelist() if not sig_entry(n)]
+                  assert len(aa) == len(set(aa)) and len(bb) == len(set(bb))
+                  assert set(aa) == set(bb), 'Unexpected entry additions or removals'
+                  changed = []
+                  for n in aa:
+                      src, dst = a.read(n), b.read(n)
+                      assert sha(expected_entry(n, src)) == sha(dst), (n, 'unexpected payload change')
+                      if src != dst:
+                          changed.append(n)
+                  assert set(changed) == set(ALLOWED), changed
+                  assert b.testzip() is None
+                  dex = [n for n in aa if re.fullmatch(r'classes\d*\.dex', n)]
+                  libs = [n for n in aa if n.startswith('lib/') and n.endswith('.so')]
+                  assert dex and libs
+                  print(f'PASS: {len(aa)-len(changed)} unchanged payload entries; {len(dex)} DEX, {len(libs)} native libraries identical')
+                  for n in dex:
+                      print(sha(a.read(n)), n)
+                  print('Only package identity in AndroidManifest.xml and resources.arsc differs; version and branding unchanged.')
+          
+          if __name__ == '__main__':
+              mode, original, clone = sys.argv[1:]
+              check_source(original)
+              if mode == 'patch':
+                  with zipfile.ZipFile(original) as a, zipfile.ZipFile(clone, 'w', allowZip64=True) as b:
+                      for info in a.infolist():
+                          if sig_entry(info.filename):
+                              continue
+                          data = expected_entry(info.filename, a.read(info.filename))
+                          # Do not copy stale ZIP alignment extras. Android zipalign runs after this.
+                          out = zipfile.ZipInfo(info.filename, info.date_time)
+                          out.compress_type = info.compress_type
+                          out.external_attr = info.external_attr
+                          out.internal_attr = info.internal_attr
+                          out.create_system = info.create_system
+                          b.writestr(out, data)
+              elif mode != 'verify':
+                  raise ValueError(mode)
+              verify(original, clone)
+          PYTHON
+          python3 clone_v15.py patch original/EVA-Listen-V15.apk unsigned.apk
+      - name: Align and permanently sign original V15 payload
+        env:
+          EVA_SIGNING_KEY_B64: ${{ secrets.EVA_SIGNING_KEY_B64 }}
+          EVA_SIGNING_PASSWORD: ${{ secrets.EVA_SIGNING_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$EVA_SIGNING_KEY_B64" && test -n "$EVA_SIGNING_PASSWORD"
+          umask 077
+          KEY="$RUNNER_TEMP/eva-original-migration.p12"
+          trap 'rm -f "$KEY"' EXIT
+          printf '%s' "$EVA_SIGNING_KEY_B64" | base64 --decode > "$KEY"
+          TOOLS="$ANDROID_HOME/build-tools/36.0.0"
+          "$TOOLS/zipalign" -P 16 -f 4 unsigned.apk aligned.apk
+          mkdir -p dist
+          "$TOOLS/apksigner" sign --ks "$KEY" --ks-type PKCS12 --ks-key-alias eva-listen --ks-pass env:EVA_SIGNING_PASSWORD --key-pass env:EVA_SIGNING_PASSWORD --v4-signing-enabled false --out dist/EVAListen-Original-V15-Permanent.apk aligned.apk
+          "$TOOLS/apksigner" verify --verbose --print-certs dist/EVAListen-Original-V15-Permanent.apk | tee dist/signing-certificate.txt
+          CERT=$(sed -nE 's/^.*Signer( #[0-9]+)?[: ]+certificate SHA-256 digest: ([[:xdigit:]:]+)[[:space:]]*$/\2/p' dist/signing-certificate.txt | tr -d ':' | tr '[:upper:]' '[:lower:]' | sort -u)
+          test "$CERT" = 'b9a2d56184eddd29a4cd1b7bee8694b71249b458de05be281f206da8ae4c97f7'
+          "$TOOLS/zipalign" -c -P 16 4 dist/EVAListen-Original-V15-Permanent.apk
+          "$TOOLS/aapt2" dump badging dist/EVAListen-Original-V15-Permanent.apk > dist/package-info.txt
+          grep -F "package: name='com.sahith.eva.listen.permanent' versionCode='47' versionName='1.11.1'" dist/package-info.txt
+          python3 clone_v15.py verify original/EVA-Listen-V15.apk dist/EVAListen-Original-V15-Permanent.apk | tee dist/payload-verification.txt
+          sha256sum dist/EVAListen-Original-V15-Permanent.apk > dist/apk-sha256.txt
+      - name: Upload permanently signed binary migration
+        uses: actions/upload-artifact@v4
+        with:
+          name: EVA-Original-V15-Permanent
+          path: dist/
+          if-no-files-found: error
+          retention-days: 90
